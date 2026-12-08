@@ -1,3 +1,48 @@
+<!--
+    ProJote.html — Le widget affiché sur le tableau de bord de Jeedom.
+
+    D'OÙ VIENNENT LES DONNÉES
+    -------------------------
+    Ce fichier n'interroge rien au chargement : tout lui est remis d'avance.
+
+        démon Python
+            │  (fin de cycle)
+            ▼
+        jeeProJote.php ─ reconstruit ENTIÈREMENT la configuration
+            │            « widget_json » de l'équipement
+            ▼
+        ProJote::toHtml() ─ lit widget_json et l'injecte ici, déjà sérialisé,
+            │               à la place du marqueur #initData#
+            ▼
+        ce fichier ─ rend le HTML à partir de cet objet JavaScript
+
+    Ensuite, et seulement sur événement : quand la commande LastLogin change,
+    le script rappelle l'action AJAX « GetWidgetData » pour relire widget_json
+    sans recharger la page. Aucun rafraîchissement automatique au chargement —
+    c'est un choix, pas un oubli.
+
+    Conséquence à garder en tête : une clé absente de widget_json vide la
+    section correspondante. C'est pour cela que le démon renvoie toujours la
+    dernière valeur connue d'un onglet qu'il n'a pas relevé, plutôt que de
+    l'omettre (voir cadence.py et ProJoted.collecter).
+
+    MARQUEURS REMPLACÉS PAR toHtml()
+    --------------------------------
+        #id#             identifiant de l'équipement — sert aussi à préfixer
+                         TOUTES les classes CSS (.pjw-#id#), pour que deux
+                         widgets côte à côte ne se marchent pas dessus
+        #initData#       le widget_json, déjà encodé en JSON
+        #visibilityMap#  quelles sections afficher, d'après la case « Afficher »
+                         de chaque commande
+        #statsData#      séries historisées des graphiques
+        #lastLoginCmdId# commande à surveiller pour déclencher un rafraîchissement
+        #accent_color#   couleur choisie dans l'onglet Affichage
+        #font_size#      taille de police choisie
+        #width#, #height# posés par le cœur de Jeedom
+
+    Le remplacement est un simple str_replace : un marqueur mal orthographié
+    reste tel quel dans la page, visible à l'écran.
+-->
 <style>
     /* ═══════════════════════════════════════════════════════
    Widget ProJote — Design v2
@@ -8,8 +53,18 @@
    ═══════════════════════════════════════════════════════ */
     .pjw-#id# {
         --pjw-a: #accent_color#;
+        /* Couleurs sémantiques foncées pour le thème clair : le vert, l'orange
+           et le rouge vifs plafonnaient entre 2,8 et 3,8 de contraste sur fond
+           blanc. Le thème sombre reprend les teintes vives (plus bas). */
+        --pjw-ok: #17693a;
+        --pjw-warn: #8a4508;
+        --pjw-bad: #a93226;
         font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-        color: inherit;
+        /* Le texte part de la couleur de contraste du thème (presque noir en
+           clair, gris clair en sombre) et non du gris moyen de Jeedom : en
+           clair, celui-ci n'atteignait que 3,9 de contraste, et les
+           transparences des textes secondaires le faisaient tomber à 1,5. */
+        color: rgb(var(--contrast-color));
         font-size: #font_size#;
         /* Point de référence pour tous les `em` enfants */
         line-height: 1.45;
@@ -19,6 +74,53 @@
     }
 
     /* ── En-tête : flex horizontal ──────────────────────── */
+    /* Bandeau d'état : le widget affiche des données figées quand un cycle
+       échoue. Discret mais pas escamotable — il annonce que ce qui suit n'est
+       plus à jour. Ambre pour une suspension d'IP, qui se résorbe seule ;
+       rouge pour un jeton refusé, qui demande une action. */
+    .pjw-#id# .pj-banner {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        padding: 8px 10px;
+        margin-bottom: 12px;
+        border-radius: 6px;
+        border-left: 3px solid #c0392b;
+        background: rgba(192, 57, 43, .10);
+        line-height: 1.35;
+    }
+
+    .pjw-#id# .pj-banner.pj-banner-wait {
+        border-left-color: #b8860b;
+        background: rgba(184, 134, 11, .10);
+    }
+
+    .pjw-#id# .pj-banner-ico {
+        flex-shrink: 0;
+        font-size: 13px;
+        color: #c0392b;
+    }
+
+    .pjw-#id# .pj-banner.pj-banner-wait .pj-banner-ico {
+        color: #b8860b;
+    }
+
+    .pjw-#id# .pj-banner-txt {
+        min-width: 0;
+    }
+
+    .pjw-#id# .pj-banner-title {
+        font-weight: 600;
+        font-size: .92em;
+    }
+
+    .pjw-#id# .pj-banner-sub {
+        font-size: .82em;
+        opacity: .85;
+        margin-top: 2px;
+        word-break: break-word;
+    }
+
     .pjw-#id# .ph {
         display: flex;
         align-items: center;
@@ -103,7 +205,7 @@
 
     .pjw-#id# .ph-school {
         font-size: 0.83em;
-        opacity: .5;
+        opacity: .62;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -113,7 +215,7 @@
     /* 10px */
     .pjw-#id# .ph-ts {
         font-size: 0.75em;
-        opacity: .28;
+        opacity: .62;
     }
 
     /* 9px */
@@ -139,7 +241,7 @@
         /* 11px */
         text-transform: uppercase;
         letter-spacing: .6px;
-        opacity: .5;
+        opacity: .62;
         margin-bottom: 2px;
     }
 
@@ -185,7 +287,7 @@
         font-size: 0.75em;
         font-weight: 700;
         /* 9px */
-        opacity: .7;
+        opacity: .8;
         min-width: 26px;
     }
 
@@ -202,14 +304,14 @@
     .pjw-#id# .edt-t-end {
         flex-shrink: 0;
         font-size: 0.75em;
-        opacity: .45;
+        opacity: .8;
         /* 9px */
         min-width: 26px;
         text-align: right;
     }
 
     .pjw-#id# .edt-pill.edt-pill-annule {
-        opacity: .45;
+        opacity: .9;
     }
 
     .pjw-#id# .edt-pill.edt-pill-gap {
@@ -224,7 +326,7 @@
     }
 
     .pjw-#id# .edt-pill.edt-pill-retenue .edt-t-name {
-        color: #e74c3c;
+        color: var(--pjw-bad);
         font-weight: 800;
         font-size: 0.83em;
         letter-spacing: .2px;
@@ -233,7 +335,7 @@
 
     .pjw-#id# .edt-pill.edt-pill-retenue .edt-t-start,
     .pjw-#id# .edt-pill.edt-pill-retenue .edt-t-end {
-        color: #e74c3c;
+        color: var(--pjw-bad);
         opacity: .9;
         font-weight: 700;
     }
@@ -255,7 +357,7 @@
         text-align: center;
         font-size: 0.75em;
         font-weight: 700;
-        color: #e74c3c;
+        color: var(--pjw-bad);
         /* 9px */
         white-space: nowrap;
         overflow: hidden;
@@ -280,7 +382,7 @@
         border: none;
         cursor: pointer;
         color: inherit;
-        opacity: .45;
+        opacity: .72;
         font-size: 1.33em;
         font-weight: 700;
         line-height: 1;
@@ -316,7 +418,7 @@
         /* 11px */
         text-transform: uppercase;
         letter-spacing: .5px;
-        opacity: .55;
+        opacity: .72;
         flex-shrink: 0;
     }
 
@@ -363,8 +465,17 @@
         margin-top: 2px;
     }
 
+    /* `wrap` et non `nowrap` : la barre fait ~650 px avec ses onze onglets,
+       or la largeur par défaut d'une tuile ProJote est de 360 px. Sans retour
+       à la ligne, les derniers onglets sortaient simplement du cadre — ni
+       visibles, ni défilables, donc inatteignables. Mesuré sur une tuile de
+       368 px : cinq onglets sur onze hors d'atteinte, dont les compétences.
+       Le défilement horizontal aurait aussi marché, mais il cache la moitié
+       de la navigation derrière un geste que rien n'annonce. */
     .pjw-#id# .tab-btns {
         display: flex;
+        flex-wrap: wrap;
+        row-gap: 2px;
         margin-bottom: 10px;
         background: rgba(var(--contrast-color), .07);
         border-radius: 8px;
@@ -376,17 +487,21 @@
         font-size: 0.83em;
         font-weight: 600;
         /* 10px */
-        padding: 4px 4px;
+        /* 6px vertical plutôt que 4 : la cible faisait 20 px de haut, sous le
+           minimum de 24 px recommandé pour un appui au doigt. */
+        padding: 6px 5px;
+        min-height: 24px;
         border: none;
         background: transparent;
         cursor: pointer;
-        color: inherit;
-        opacity: .45;
+        /* Atténué par sa couleur et non par son opacité : une opacité
+           s'appliquerait aussi au badge rouge qu'il contient. */
+        color: rgba(var(--contrast-color), .78);
         border-radius: 6px;
         display: flex;
         align-items: center;
         gap: 3px;
-        transition: opacity .15s, background .15s;
+        transition: color .15s, background .15s;
         flex: 1;
         justify-content: center;
         white-space: nowrap;
@@ -398,18 +513,17 @@
     }
 
     .pjw-#id# .tab-btn:hover {
-        opacity: .65;
+        color: rgb(var(--contrast-color));
     }
 
     .pjw-#id# .tab-btn.active {
-        opacity: 1;
         background: color-mix(in srgb, var(--pjw-a) 18%, transparent);
         color: var(--pjw-a);
         box-shadow: 0 1px 3px rgba(0, 0, 0, .1);
     }
 
     .pjw-#id# .tab-badge {
-        background: #e74c3c;
+        background: #c0392b;
         color: #fff;
         border-radius: 8px;
         padding: 0 4px;
@@ -432,6 +546,35 @@
 
     .pjw-#id# .tab-pane.active {
         display: block;
+        /* Sans plafond, la tuile s'étire à la hauteur de son onglet le plus
+           chargé et bouscule la mise en page du dashboard. Depuis que la liste
+           des devoirs couvre la semaine, elle en compte couramment une dizaine.
+           Hauteur en em : elle suit la taille de police choisie par
+           l'utilisateur dans les paramètres du widget. */
+        max-height: 22em;
+        overflow-y: auto;
+        overflow-x: hidden;
+        /* Ascenseur discret, pour ne pas manger la largeur utile ni jurer avec
+           les thèmes sombres. */
+        scrollbar-width: thin;
+        scrollbar-color: rgba(var(--contrast-color), .25) transparent;
+    }
+
+    .pjw-#id# .tab-pane.active::-webkit-scrollbar {
+        width: 6px;
+    }
+
+    .pjw-#id# .tab-pane.active::-webkit-scrollbar-track {
+        background: transparent;
+    }
+
+    .pjw-#id# .tab-pane.active::-webkit-scrollbar-thumb {
+        background: rgba(var(--contrast-color), .25);
+        border-radius: 3px;
+    }
+
+    .pjw-#id# .tab-pane.active::-webkit-scrollbar-thumb:hover {
+        background: rgba(var(--contrast-color), .4);
     }
 
     /* ── Items devoirs ───────────────────────────────────── */
@@ -441,7 +584,7 @@
         /* 9px */
         text-transform: uppercase;
         letter-spacing: .8px;
-        opacity: .4;
+        opacity: .62;
         margin: 6px 0 4px;
     }
 
@@ -475,6 +618,32 @@
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+        /* Élément flex depuis l'ajout de l'échéance : sans min-width nul, la
+           largeur minimale du contenu l'emporte et la matière déborde au lieu
+           d'être tronquée, poussant la date hors de la tuile. */
+        min-width: 0;
+        flex: 1 1 auto;
+    }
+
+    .pjw-#id# .dv-subject-row {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 6px;
+    }
+
+    .pjw-#id# .dv-echeance {
+        font-size: 0.78em;
+        font-weight: 600;
+        opacity: .72;
+        white-space: nowrap;
+        flex: 0 0 auto;
+    }
+
+    /* Échéance dépassée : seul cas où la date mérite d'attirer l'œil. */
+    .pjw-#id# .dv-echeance.dv-retard {
+        color: var(--al-danger-color, #E74C3C);
+        opacity: .9;
     }
 
     .pjw-#id# .dv-desc {
@@ -484,28 +653,94 @@
         margin-top: 1px;
     }
 
-    /* 10px */
-    .pjw-#id# .dv-files {
-        margin-top: 3px;
-        display: flex;
-        flex-wrap: wrap;
-        gap: 3px;
+    /* Thème sombre de Jeedom : son texte est déjà un gris clair, et les
+       transparences ci-dessus, réglées sur le thème clair, le faisaient
+       tomber sous le seuil de lisibilité — 3,31 pour le texte d'un devoir
+       ou d'un contenu, 2,79 pour sa date, 3,15 pour un onglet inactif. */
+    body[data-theme*="Dark"] .pjw-#id# .dv-desc,
+    body[data-theme*="Dark"] .pjw-#id# .dv-echeance {
+        opacity: .9;
     }
 
+
+    /* Titre et catégorie d'un contenu de séance */
+    .pjw-#id# .dv-ctitre {
+        font-style: italic;
+    }
+
+    /* Replié : titre sur 2 lignes, texte sur 3. Seules les entrées réellement
+       coupées (classe dv-tronque, posée après rendu) se déplient, d'un clic ou
+       au clavier, et portent le chevron. */
+    .pjw-#id# .dv-contenu.dv-tronque {
+        cursor: pointer;
+    }
+
+    .pjw-#id# .dv-contenu.dv-tronque .dv-subject-row::after {
+        content: '▾';
+        opacity: .5;
+        margin-left: 4px;
+        transition: transform .2s;
+    }
+
+    .pjw-#id# .dv-contenu.dv-tronque.dv-ouvert .dv-subject-row::after {
+        transform: rotate(180deg);
+    }
+
+    .pjw-#id# .dv-contenu:focus-visible {
+        outline: 2px solid var(--pjw-a);
+        outline-offset: 1px;
+    }
+
+    .pjw-#id# .dv-contenu .dv-ctitre,
+    .pjw-#id# .dv-contenu .dv-clamp {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+    }
+
+    .pjw-#id# .dv-contenu .dv-ctitre {
+        -webkit-line-clamp: 2;
+        line-clamp: 2;
+    }
+
+    .pjw-#id# .dv-contenu .dv-clamp {
+        -webkit-line-clamp: 3;
+        line-clamp: 3;
+    }
+
+    .pjw-#id# .dv-contenu.dv-ouvert .dv-ctitre,
+    .pjw-#id# .dv-contenu.dv-ouvert .dv-clamp {
+        display: block;
+        -webkit-line-clamp: unset;
+        line-clamp: unset;
+    }
+
+    /* 10px */
+    .pjw-#id# .dv-files {
+        margin-top: 4px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+
+    /* Couleurs du thème (clair comme sombre) et hauteur suffisante pour le
+       doigt : la pastille ne doit pas se confondre avec l'entrée qui la porte. */
     .pjw-#id# .dv-file-link {
         font-size: 0.75em;
-        color: #3498db;
+        color: inherit;
         text-decoration: none;
         /* 9px */
-        background: rgba(52, 152, 219, .1);
-        border-radius: 4px;
-        padding: 1px 6px;
+        background: rgba(var(--contrast-color), .08);
+        border: 1px solid rgba(var(--contrast-color), .15);
+        border-radius: 11px;
+        padding: 4px 8px;
+        min-height: 24px;
+        line-height: 16px;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        max-width: 120px;
+        max-width: 140px;
         display: inline-block;
-        border: 1px solid rgba(52, 152, 219, .2);
     }
 
     .pjw-#id# .dv-file-link:hover {
@@ -543,7 +778,7 @@
 
     .pjw-#id# .dn-d {
         font-size: 0.75em;
-        opacity: .38;
+        opacity: .72;
         flex-shrink: 0;
         /* 9px */
         min-width: 26px;
@@ -575,22 +810,22 @@
 
     .pjw-#id# .dn-v.c-ok {
         background: rgba(39, 174, 96, .15);
-        color: #27ae60;
+        color: var(--pjw-ok);
     }
 
     .pjw-#id# .dn-v.c-warn {
         background: rgba(230, 126, 34, .15);
-        color: #e67e22;
+        color: var(--pjw-warn);
     }
 
     .pjw-#id# .dn-v.c-bad {
         background: rgba(231, 76, 60, .15);
-        color: #e74c3c;
+        color: var(--pjw-bad);
     }
 
     .pjw-#id# .dn-mc {
         font-size: 0.75em;
-        opacity: .4;
+        opacity: .72;
         flex-shrink: 0;
     }
 
@@ -620,7 +855,7 @@
 
     .pjw-#id# .vs-summary-lbl {
         font-size: 0.92em;
-        opacity: .55;
+        opacity: .72;
     }
 
     /* 11px */
@@ -663,7 +898,7 @@
     /* 10px */
     .pjw-#id# .vs-info {
         flex: 1;
-        opacity: .6;
+        opacity: .72;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -683,16 +918,16 @@
     }
 
     .pjw-#id# .vs-tag-ok {
-        background: #27ae60;
+        background: #1e8449;
     }
 
     .pjw-#id# .vs-tag-nok {
-        background: #e74c3c;
+        background: #c0392b;
     }
 
     .pjw-#id# .vs-row2 {
         font-size: 0.75em;
-        opacity: .45;
+        opacity: .72;
         /* 9px */
         white-space: nowrap;
         overflow: hidden;
@@ -702,15 +937,21 @@
 
     /* ── Couleurs sémantiques ───────────────────────────── */
     .pjw-#id# .c-ok {
-        color: #27ae60;
+        color: var(--pjw-ok);
     }
 
     .pjw-#id# .c-warn {
-        color: #e67e22;
+        color: var(--pjw-warn);
     }
 
     .pjw-#id# .c-bad {
-        color: #e74c3c;
+        color: var(--pjw-bad);
+    }
+
+    body[data-theme*="Dark"] .pjw-#id# {
+        --pjw-ok: #2ecc71;
+        --pjw-warn: #f5a623;
+        --pjw-bad: #ff8f84;
     }
 
     /* ── État vide ──────────────────────────────────────── */
@@ -718,7 +959,9 @@
         text-align: center;
         padding: 8px 0;
         font-size: 0.83em;
-        opacity: .28;
+        /* « Aucun devoir », « Aucune punition » : c'est une information, pas une
+           absence d'information. A 0.28 le rapport de contraste tombait a 1.99. */
+        opacity: .62;
         /* 10px */
         letter-spacing: .3px;
     }
@@ -793,7 +1036,7 @@
     .pjw-#id# .pj-msg-extract { opacity: .8; margin-top: 2px; }
 
     /* ── v1.1.0 — Onglet Statistiques ───────────────────────── */
-    .pjw-#id# .pj-stat-hint { font-size: 0.78em; opacity: .6; margin: 2px 0 8px; }
+    .pjw-#id# .pj-stat-hint { font-size: 0.78em; opacity: .72; margin: 2px 0 8px; }
     .pjw-#id# .pj-stat-row {
         padding: 6px 4px;
         border-bottom: 1px solid rgba(0,0,0,.06);
@@ -840,12 +1083,50 @@
     .pjw-#id# .pj-alert-retard,
     .pjw-#id# .pj-alert-punition { border-left-color: #c0392b; }
     .pjw-#id# .pj-alert-baisse   { border-left-color: #e67e22; }
-    .pjw-#id# .pj-alert-date { opacity: .6; min-width: 92px; white-space: nowrap; }
+    .pjw-#id# .pj-alert-date { opacity: .72; min-width: 92px; white-space: nowrap; }
     .pjw-#id# .pj-alert-label { flex: 1; }
     .pjw-#id# .pj-notif-row {
         padding: 6px 8px;
         border-bottom: 1px solid rgba(0,0,0,.06);
         font-size: 0.86em;
+    }
+
+    /* Pièces jointes d'une actualité. Toutes sont montrées — les lister ne coûte
+       aucune requête à Pronote — mais seules celles qui correspondent aux
+       mots-clés de l'utilisateur sont rapatriées. La disquette dit laquelle est
+       laquelle : opaque et cliquable quand le fichier est sur le disque, grisée
+       quand il est resté chez Pronote. */
+    .pjw-#id# .pj-pj-liste {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        margin-top: 4px;
+    }
+    .pjw-#id# .pj-pj {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        max-width: 100%;
+        padding: 2px 7px;
+        border-radius: 10px;
+        font-size: 0.92em;
+        background: rgba(var(--contrast-color), .07);
+        opacity: .45;
+        text-decoration: none;
+        color: inherit;
+    }
+    .pjw-#id# .pj-pj .pj-pj-nom {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .pjw-#id# .pj-pj-prise {
+        opacity: 1;
+        background: rgba(39, 174, 96, .16);
+        font-weight: 600;
+    }
+    .pjw-#id# a.pj-pj-prise:hover {
+        background: rgba(39, 174, 96, .28);
     }
     .pjw-#id# .pj-notif-row.pj-notif-unread {
         background: rgba(41, 128, 185, .07);
@@ -871,7 +1152,7 @@
     .pjw-#id# .pj-comp-row:last-child { border-bottom: none; }
     .pjw-#id# .pj-comp-head { display: flex; justify-content: space-between; gap: 8px; }
     .pjw-#id# .pj-comp-sub { font-weight: 600; }
-    .pjw-#id# .pj-comp-date { opacity: .6; white-space: nowrap; }
+    .pjw-#id# .pj-comp-date { opacity: .72; white-space: nowrap; }
     .pjw-#id# .pj-comp-name { opacity: .85; margin-top: 2px; }
     .pjw-#id# .pj-comp-pills { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
     .pjw-#id# .pj-comp-pill {
@@ -881,6 +1162,9 @@
 </style>
 
 <div class="pjw-#id#">
+
+    <!-- ══ BANDEAU D'ÉTAT ═════════════════════════════════ -->
+    <div class="pj-banner" id="pjwban#id#" style="display:none"></div>
 
     <!-- ══ EN-TÊTE ════════════════════════════════════════ -->
     <div class="ph">
@@ -947,6 +1231,10 @@
         <div class="tab-btns">
             <button class="tab-btn active" data-tab="dv#id#"><i class="fas fa-book"></i> Dev.<span class="tab-badge"
                     id="pjwbdv#id#"></span></button>
+            <!-- Contenu des séances (cahier de textes), à côté des devoirs :
+                 des consignes s'y glissent parfois hors « Travail à faire ». -->
+            <button class="tab-btn" data-tab="cours#id#"><i class="fas fa-book-open"></i> Cours<span class="tab-badge"
+                    id="pjwbcours#id#"></span></button>
             <button class="tab-btn" data-tab="notes#id#"><i class="fas fa-star"></i> Notes</button>
             <button class="tab-btn" data-tab="abs#id#"><i class="fas fa-user-times"></i> Abs.<span class="tab-badge"
                     id="pjwbabs#id#"></span></button>
@@ -954,6 +1242,9 @@
                     id="pjwbret#id#"></span></button>
             <button class="tab-btn" data-tab="pun#id#"><i class="fas fa-exclamation-triangle"></i> Pun.<span
                     class="tab-badge" id="pjwbpun#id#"></span></button>
+            <!-- v1.7.1 -->
+            <button class="tab-btn" data-tab="evt#id#"><i class="fas fa-clipboard-list"></i> Carnet<span
+                    class="tab-badge" id="pjwbevt#id#"></span></button>
             <!-- v1.0.1 -->
             <button class="tab-btn" data-tab="menu#id#"><i class="fas fa-utensils"></i> Menu<span class="tab-badge"
                     id="pjwbmenu#id#"></span></button>
@@ -962,16 +1253,30 @@
             <!-- v1.1.0 -->
             <button class="tab-btn" data-tab="stats#id#"><i class="fas fa-chart-line"></i> Stats<span class="tab-badge"
                     id="pjwbstats#id#"></span></button>
-            <button class="tab-btn" data-tab="alertes#id#"><i class="fas fa-bell"></i> Alertes<span class="tab-badge"
-                    id="pjwbalertes#id#"></span></button>
+            <!-- v1.7.1 : « Alertes » mélangeait deux choses — les évènements que
+                 ProJote fabrique (nouvelle note, nouvelle absence) et les
+                 actualités publiées par l'établissement. Deux onglets désormais,
+                 les évènements en dernier : ce sont les moins consultés, et ils
+                 doublonnent souvent ce que les autres onglets montrent déjà. -->
+            <button class="tab-btn" data-tab="notif#id#"><i class="fas fa-bullhorn"></i> Notif.<span class="tab-badge"
+                    id="pjwbnotif#id#"></span></button>
             <button class="tab-btn" data-tab="comp#id#"><i class="fas fa-award"></i> Compét.<span class="tab-badge"
                     id="pjwbcomp#id#"></span></button>
+            <button class="tab-btn" data-tab="alertes#id#"><i class="fas fa-bell"></i> Évèn.<span class="tab-badge"
+                    id="pjwbalertes#id#"></span></button>
         </div>
 
         <!-- Devoirs (défaut) -->
         <div class="tab-pane active" id="dv#id#">
             <div id="pjwdv#id#">
                 <div class="p-empty">Aucun devoir</div>
+            </div>
+        </div>
+
+        <!-- Contenu des cours -->
+        <div class="tab-pane" id="cours#id#">
+            <div id="pjwcours#id#">
+                <div class="p-empty">Aucun contenu de cours</div>
             </div>
         </div>
 
@@ -999,6 +1304,20 @@
         <!-- Punitions -->
         <div class="tab-pane" id="pun#id#">
             <div id="pjwpun#id#">
+                <div class="p-empty">–</div>
+            </div>
+        </div>
+
+        <!-- v1.7.1 — Actualités publiées par l'établissement -->
+        <div class="tab-pane" id="notif#id#">
+            <div id="pjwnotif#id#">
+                <div class="p-empty">–</div>
+            </div>
+        </div>
+
+        <!-- v1.7.1 — Évènements de vie scolaire (carnet) -->
+        <div class="tab-pane" id="evt#id#">
+            <div id="pjwevt#id#">
                 <div class="p-empty">–</div>
             </div>
         </div>
@@ -1376,12 +1695,39 @@
             var fillEl = el('pjwnbf' + ID);
             var trendEl = el('pjwtrend' + ID);
 
-            // Utilisation de la moyenne officielle Pronote si disponible
-            // Pronote retourne "-1" comme sentinelle quand la moyenne n'est pas calculée
-            var officialAvg = (d.moyennes_periodes && d.moyennes_periodes.length > 0)
-                ? d.moyennes_periodes[d.moyennes_periodes.length - 1].moyenne_eleve
-                : null;
-            if (officialAvg !== null && (parseFloat(String(officialAvg).replace(',', '.')) < 0 || String(officialAvg).trim() === '')) officialAvg = null;
+            // Moyenne officielle Pronote, celle de la PÉRIODE EN COURS.
+            //
+            // On prenait auparavant la dernière entrée du tableau. Pronote en
+            // ajoute une pour « Hors période » — un fourre-tout qui arrive en
+            // queue de liste et n'a rien à voir avec le trimestre courant. Sur
+            // le compte de démonstration, le tableau de bord affichait ainsi la
+            // moyenne de ce fourre-tout au lieu de celle du trimestre.
+            //
+            // À défaut de connaître la période en cours (charge d'une version
+            // antérieure), on retient la dernière entrée réellement numérique
+            // plutôt que la dernière tout court.
+            var officialAvg = null;
+            if (d.moyennes_periodes && d.moyennes_periodes.length) {
+                var estNombre = function (v) {
+                    var s = String(v === undefined || v === null ? '' : v).replace(',', '.').trim();
+                    return s !== '' && isFinite(parseFloat(s)) && parseFloat(s) >= 0;
+                };
+                var courante = String(d.periode_courante || '').trim();
+                var choisie = null;
+                if (courante) {
+                    d.moyennes_periodes.forEach(function (p) {
+                        if (String(p.periode || '').trim() === courante && estNombre(p.moyenne_eleve)) {
+                            choisie = p;
+                        }
+                    });
+                }
+                if (!choisie) {
+                    d.moyennes_periodes.forEach(function (p) {
+                        if (estNombre(p.moyenne_eleve)) { choisie = p; }
+                    });
+                }
+                if (choisie) { officialAvg = choisie.moyenne_eleve; }
+            }
 
             if (!officialAvg && (!notes || !Array.isArray(notes) || !notes.length)) {
                 if (moyEl) moyEl.textContent = '–';
@@ -1486,8 +1832,14 @@
                     ? '<span class="vs-tag vs-tag-ok">Justifiée</span>'
                     : '<span class="vs-tag vs-tag-nok">Non justifiée</span>';
                 var duree = [];
-                if (a.nb_jours) duree.push(a.nb_jours + 'j');
-                if (a.nb_heures) duree.push(a.nb_heures + 'h');
+                // nb_jours est en réalité un nombre de DEMI-JOURNÉES : Pronote
+                // renvoie NbrJours = 2 pour une absence d'une seule journée
+                // (matin + après-midi). pronotepy le nomme `days`, d'où le
+                // malentendu.
+                if (a.nb_jours) duree.push(a.nb_jours + ' demi-j');
+                // nb_heures arrive déjà formaté par Pronote (« 6h00 ») : y
+                // ajouter un 'h' donnait « 6h00h ».
+                if (a.nb_heures) duree.push(a.nb_heures);
                 var dureeStr = duree.join(' ');
                 var row2 = [a.raison, dureeStr].filter(Boolean).join(' · ');
                 return '<div class="vs-item">' +
@@ -1591,11 +1943,116 @@
             container.innerHTML = summary + items;
         }
 
+        /* ─── CARNET : évènements de vie scolaire (v1.7.1) ─── */
+        // Observations, défauts de carnet et mesures conservatoires : PRONOTE les
+        // range dans la même liste que les absences, distingués par un code. Ils
+        // étaient collectés depuis la v1.7.0 et présents dans widget_json, mais
+        // aucune vue d'ensemble ne les lisait — seule la commande isolée les
+        // montrait. Un carnet à neuf entrées restait donc invisible ici.
+        function renderEvenements(d) {
+            var container = el('pjwevt' + ID);
+            if (!container) return;
+            if (!VIS.evenements) {
+                var pane = el('evt' + ID); if (pane) pane.style.display = 'none';
+                return;
+            }
+            var list = d.evenements || [];
+            var count = d.nb_evenements != null ? d.nb_evenements : list.length;
+            var colorClass = count === 0 ? 'c-ok' : 'c-warn';
+            var summary = '<div class="vs-summary">' +
+                '<span class="vs-summary-count ' + colorClass + '">' + count + '</span>' +
+                '<span class="vs-summary-lbl">' +
+                (count <= 1 ? 'évènement' : 'évènements') + ' cette année</span>' +
+                '</div>';
+            if (!list.length) {
+                container.innerHTML = summary + '<div class="p-empty">Aucun évènement</div>';
+                return;
+            }
+            // Une couleur par catégorie : l'observation n'a pas le poids d'une
+            // mesure conservatoire, et le carnet se lit d'un coup d'œil.
+            // Les libellés sont ceux de collecteurs._LIBELLES_EVENEMENTS, mot
+            // pour mot : toute divergence ferait retomber la catégorie sur la
+            // couleur par défaut sans que rien ne le signale.
+            var couleurs = {
+                'Observation': '#e67e22',
+                'Défaut de carnet/carte': '#d35400',
+                'Mesure conservatoire': '#c0392b'
+            };
+            // PRONOTE ne range pas la date au même endroit selon la catégorie :
+            // une observation porte un « dateDebut » horodaté, un défaut de carnet
+            // un simple « date ». On n'affiche donc que le jour, sinon la liste
+            // mélange « 15/09/2026 » et « 26/06/2026 08:00:00 ».
+            function jourSeul(v) {
+                return String(v || '').trim().split(' ')[0];
+            }
+            // Le libellé répète souvent la catégorie (« Observation » / « Observation »).
+            // On ne le montre que s'il apporte quelque chose, comme « Leçon non apprise ».
+            function normalise(v) {
+                var mots = String(v || '').toLowerCase().split(/[^a-z]+/);
+                return mots.map(function (m) {
+                    return m.replace(/s$/, '');
+                }).join('');
+            }
+            var items = list.map(function (e) {
+                var teinte = couleurs[e.categorie] || '#e67e22';
+                var libelleUtile = e.libelle &&
+                    normalise(e.libelle) !== normalise(e.categorie);
+                return '<div class="vs-item">' +
+                    '<div class="vs-bar" style="background:' + teinte + '"></div>' +
+                    '<div class="vs-content">' +
+                    '<div class="vs-row1">' +
+                    '<span class="vs-date">' + esc(jourSeul(e.date)) + '</span>' +
+                    '<span class="vs-info">' + esc(e.categorie || '') + '</span>' +
+                    '</div>' +
+                    (libelleUtile ? '<div class="vs-row2">' + esc(e.libelle) + '</div>' : '') +
+                    '</div>' +
+                    '</div>';
+            }).join('');
+            container.innerHTML = summary + items;
+        }
+
+        /* Pièces jointes d'un devoir ou d'un contenu de cours */
+        function fichiersHtml(fichiers) {
+            if (!fichiers || !fichiers.length) return '';
+            return '<div class="dv-files">' +
+                fichiers.map(function (f) {
+                    var icon = f.type === 0 ? '🔗' : '📎';
+                    return '<a class="dv-file-link" href="' + escAttr(f.url) + '" target="_blank" rel="noopener" title="' + escAttr(f.nom) + '">' +
+                        icon + ' ' + esc(f.nom) + '</a>';
+                }).join('') +
+                '</div>';
+        }
+
         /* ─── DEVOIRS (onglet) ────────────────────────────── */
         function renderDevoirs(d) {
             var dvEl = el('pjwdv' + ID);
             if (!dvEl) return;
             if (!VIS.devoirs) { var pane = el('dv' + ID); if (pane) pane.style.display = 'none'; return; }
+
+            /* Échéance en toutes lettres, calculée au rendu et non à la collecte :
+               un widget resté ouvert la nuit ne doit pas annoncer « Aujourd'hui »
+               pour le travail de la veille. Sans date_iso — widget_json produit
+               par une version antérieure — on retombe sur le jj/mm de la collecte. */
+            var PJ_JOURS = ['Dimanche', 'Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi'];
+            function echeance(dv) {
+                var iso = dv.date_iso;
+                if (!iso) return { texte: dv.date || '', retard: false };
+                var p = String(iso).split('-');
+                if (p.length !== 3) return { texte: dv.date || '', retard: false };
+                var d = new Date(+p[0], +p[1] - 1, +p[2]);
+                if (isNaN(d.getTime())) return { texte: dv.date || '', retard: false };
+                var today = new Date();
+                today.setHours(0, 0, 0, 0);
+                var jours = Math.round((d.getTime() - today.getTime()) / 86400000);
+                var jj = ('0' + d.getDate()).slice(-2);
+                var mm = ('0' + (d.getMonth() + 1)).slice(-2);
+                if (jours < 0) return { texte: 'En retard · ' + jj + '/' + mm, retard: true };
+                if (jours === 0) return { texte: "Aujourd'hui", retard: false };
+                if (jours === 1) return { texte: 'Demain', retard: false };
+                /* Au-delà d'une semaine, le seul nom du jour redeviendrait ambigu. */
+                if (jours <= 6) return { texte: PJ_JOURS[d.getDay()], retard: false };
+                return { texte: PJ_JOURS[d.getDay()].slice(0, 3) + '. ' + jj + '/' + mm, retard: false };
+            }
 
             function devoirHtml(list) {
                 return list.map(function (dv) {
@@ -1603,21 +2060,16 @@
                     var color = dv.color || subjectColor(dv.title);
                     var tooltip = escAttr((dv.title || '') + (dv.description ? ' — ' + dv.description : ''));
                     var subject = (done ? '✓ ' : '') + esc(dv.title || '–');
-                    var filesHtml = '';
-                    if (dv.fichiers && dv.fichiers.length) {
-                        filesHtml = '<div class="dv-files">' +
-                            dv.fichiers.map(function (f) {
-                                var icon = f.type === 0 ? '🔗' : '📎';
-                                return '<a class="dv-file-link" href="' + escAttr(f.url) + '" target="_blank" title="' + escAttr(f.nom) + '">' +
-                                    icon + ' ' + esc(f.nom) + '</a>';
-                            }).join('') +
-                            '</div>';
-                    }
+                    var ech = echeance(dv);
+                    var echHtml = ech.texte
+                        ? '<span class="dv-echeance' + (ech.retard ? ' dv-retard' : '') + '">' + esc(ech.texte) + '</span>'
+                        : '';
+                    var filesHtml = fichiersHtml(dv.fichiers);
                     return (
                         '<div class="dv-item' + (done ? ' dv-done' : '') + '" title="' + tooltip + '">' +
                         '<div class="dv-bar" style="background:' + esc(color) + '"></div>' +
                         '<div class="dv-content">' +
-                        '<div class="dv-subject">' + subject + '</div>' +
+                        '<div class="dv-subject-row"><div class="dv-subject">' + subject + '</div>' + echHtml + '</div>' +
                         (dv.description ? '<div class="dv-desc">' + esc(dv.description) + '</div>' : '') +
                         filesHtml +
                         '</div>' +
@@ -1626,12 +2078,103 @@
                 }).join('');
             }
 
-            var auj = (d.devoirs || []);
-            var dem = (d.devoirs_demain || []);
-            var html = '';
-            if (auj.length) html += '<div class="dv-section-title">Aujourd\'hui</div>' + devoirHtml(auj);
-            if (dem.length) html += '<div class="dv-section-title">Demain</div>' + devoirHtml(dem);
-            dvEl.innerHTML = html || '<div class="p-empty">Aucun devoir</div>';
+            /* Une seule liste : « devoirs » couvre désormais la fenêtre configurée
+               (7 jours par défaut) et contient donc déjà le travail de demain.
+               Garder les deux sections afficherait deux fois les mêmes devoirs.
+               Repli sur « devoirs_demain » quand la fenêtre est réglée sur le seul
+               jour même : la liste principale est alors vide hors jour de classe,
+               alors que du travail attend pour le prochain jour. */
+            var liste = (d.devoirs || []);
+            if (!liste.length) liste = (d.devoirs_demain || []);
+            dvEl.innerHTML = liste.length
+                ? devoirHtml(liste)
+                : '<div class="p-empty">Aucun devoir</div>';
+        }
+
+        /* ─── CONTENU DES COURS (onglet) ──────────────────── */
+        /* Contenu des séances (cahier de textes) : le professeur y glisse
+           parfois des consignes qui ne figurent pas dans « Travail à faire ».
+           Séances passées, de la plus récente à la plus ancienne.
+           L'état déplié est conservé d'un rendu à l'autre : une mise à jour du
+           widget ne doit pas replier le texte qu'un enfant est en train de lire. */
+        var COURS_OUVERTS = {};
+
+        function renderCours(d) {
+            var coursEl = el('pjwcours' + ID);
+            if (!coursEl) return;
+            if (VIS.contenu_cours === false) { var pane = el('cours' + ID); if (pane) pane.style.display = 'none'; return; }
+
+            var contenus = d.contenus_cours || [];
+            if (!contenus.length) {
+                coursEl.innerHTML = '<div class="p-empty">Aucun contenu de cours</div>';
+                return;
+            }
+            coursEl.innerHTML = contenus.map(function (c) {
+                var color = c.color || subjectColor(c.title);
+                var quand = (c.date || '') + (c.heure ? ' · ' + c.heure : '');
+                var titre = [c.titre, c.categorie].filter(function (s) { return s; }).join(' — ');
+                var tooltip = escAttr((c.title || '') + (titre ? ' — ' + titre : '') + (c.description ? ' — ' + c.description : ''));
+                // Clé stable d'une entrée, pour retrouver son état déplié
+                var cle = escAttr([c.title, c.date, c.heure, c.titre, (c.description || '').slice(0, 40)].join('|'));
+                var ouvert = !!COURS_OUVERTS[cle];
+                return (
+                    '<div class="dv-item dv-contenu' + (ouvert ? ' dv-ouvert' : '') + '" data-k="' + cle + '" title="' + tooltip + '">' +
+                    '<div class="dv-bar" style="background:' + esc(color) + '"></div>' +
+                    '<div class="dv-content">' +
+                    '<div class="dv-subject-row"><div class="dv-subject">' + esc(c.title || '–') + '</div>' +
+                    (quand ? '<span class="dv-echeance">' + esc(quand) + '</span>' : '') + '</div>' +
+                    (titre ? '<div class="dv-desc dv-ctitre">' + esc(titre) + '</div>' : '') +
+                    (c.description ? '<div class="dv-desc dv-clamp">' + esc(c.description) + '</div>' : '') +
+                    fichiersHtml(c.fichiers) +
+                    '</div>' +
+                    '</div>'
+                );
+            }).join('');
+            marquerTronques();
+
+            /* Seules les entrées réellement coupées deviennent dépliables. La
+               mesure n'a de sens que si l'onglet est affiché : elle est refaite
+               quand il s'ouvre. */
+            function marquerTronques() {
+                coursEl.querySelectorAll('.dv-contenu').forEach(function (item) {
+                    if (item.classList.contains('dv-tronque')) return;
+                    var coupe = item.classList.contains('dv-ouvert') ||
+                        [].some.call(item.querySelectorAll('.dv-clamp, .dv-ctitre'), function (t) {
+                            return t.clientHeight > 0 && t.scrollHeight > t.clientHeight + 1;
+                        });
+                    if (!coupe) return;
+                    item.classList.add('dv-tronque');
+                    item.setAttribute('role', 'button');
+                    item.setAttribute('tabindex', '0');
+                    item.setAttribute('aria-expanded', item.classList.contains('dv-ouvert') ? 'true' : 'false');
+                });
+            }
+
+            function basculerContenu(item) {
+                var ouvert = item.classList.toggle('dv-ouvert');
+                item.setAttribute('aria-expanded', ouvert ? 'true' : 'false');
+                if (ouvert) COURS_OUVERTS[item.getAttribute('data-k')] = true;
+                else delete COURS_OUVERTS[item.getAttribute('data-k')];
+            }
+
+            /* Une entrée coupée se déplie ou se replie au clic : le survol ne
+               suffit pas, la tablette n'en a pas. Les liens des pièces jointes
+               gardent leur comportement. Affecter onclick (et non
+               addEventListener) évite d'empiler un gestionnaire à chaque rendu. */
+            coursEl.onclick = function (ev) {
+                if (ev.target.closest('a')) return;
+                var item = ev.target.closest('.dv-contenu.dv-tronque');
+                if (item) basculerContenu(item);
+            };
+            coursEl.onkeydown = function (ev) {
+                if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.classList.contains('dv-tronque')) {
+                    ev.preventDefault();
+                    basculerContenu(ev.target);
+                }
+            };
+            // L'onglet masqué au rendu : mesurer quand il s'affiche
+            var onglet = document.querySelector('[data-tab="cours' + ID + '"]');
+            if (onglet) onglet.onclick = function () { setTimeout(marquerTronques, 0); };
         }
 
         /* ─── MENU CANTINE (v1.0.1) ───────────────────────── */
@@ -1733,36 +2276,87 @@
         }
 
         /* ─── ALERTES (v1.1.0) ────────────────────────────── */
-        function renderAlertes(d) {
+        /* Les pièces jointes d'une actualité, rapatriées ou non.
+           Une disquette opaque = le fichier est sur le disque de Jeedom et
+           s'ouvre d'un clic ; grisée = il existe chez Pronote mais n'a pas été
+           demandé. Le lien direct vers Pronote n'aurait aucun sens : son URL
+           porte l'identifiant de session et meurt avec elle. */
+        function piecesJointes(n) {
+            var liste = n.pieces_jointes || [];
+            if (!liste.length) return '';
+            /* Point d'accès authentifié, et non un lien direct : le dossier des
+               pièces jointes est fermé en HTTP (documents concernant un mineur).
+               L'ancienne racine désignait en plus « pieces_jointes/ », alors que le
+               collecteur écrit dans « file/ » — le lien du widget ne pouvait donc
+               pas aboutir, même sans la question des droits. */
+            var racine = '/plugins/ProJote/core/php/fichier.php?id=' +
+                encodeURIComponent(ID) + '&fichier=';
+            var puces = liste.map(function (p) {
+                var nom = esc(p.nom || '?');
+                if (p.recuperee && p.fichier) {
+                    return '<a class="pj-pj pj-pj-prise" target="_blank" rel="noopener" ' +
+                        'href="' + racine + encodeURIComponent(p.fichier) + '" ' +
+                        'title="Enregistré par ProJote — ouvrir">' +
+                        '<i class="fas fa-save"></i><span class="pj-pj-nom">' + nom + '</span></a>';
+                }
+                var motif = p.lien ? 'Lien externe, non téléchargé' : 'Non rapatrié';
+                return '<span class="pj-pj" title="' + motif + '">' +
+                    '<i class="fas ' + (p.lien ? 'fa-link' : 'fa-save') + '"></i>' +
+                    '<span class="pj-pj-nom">' + nom + '</span></span>';
+            }).join('');
+            return '<div class="pj-pj-liste">' + puces + '</div>';
+        }
+
+        /* Les évènements que ProJote fabrique lui-même : nouvelle note,
+           nouvelle absence, matière en baisse. À ne pas confondre avec le
+           Carnet, qui vient de Pronote. */
+        function renderEvenementsProjote(d) {
             var elA = el('pjwalertes' + ID);
             if (!elA) return;
-            if (VIS && VIS.alertes === false) {
+            if (VIS && VIS.evenements_projote === false) {
                 var pane = el('alertes' + ID); if (pane) pane.style.display = 'none';
                 return;
             }
-            var html = '';
             var events = d.events || [];
-            if (events.length) {
-                html += '<div class="dv-section-title">Événements ProJote</div>';
-                events.forEach(function (e) {
-                    var type = (e.type || '').replace(/[^a-z]/gi, '');
-                    html += '<div class="pj-alert-row pj-alert-' + type + '">' +
-                        '<span class="pj-alert-date">' + esc(e.date || '') + '</span>' +
-                        '<span class="pj-alert-label">' + esc(e.label || '') + '</span></div>';
-                });
+            if (!events.length) {
+                elA.innerHTML = '<div class="p-empty">Aucun évènement</div>';
+                return;
+            }
+            var html = '';
+            events.forEach(function (e) {
+                var type = (e.type || '').replace(/[^a-z]/gi, '');
+                html += '<div class="pj-alert-row pj-alert-' + type + '">' +
+                    '<span class="pj-alert-date">' + esc(e.date || '') + '</span>' +
+                    '<span class="pj-alert-label">' + esc(e.label || '') + '</span></div>';
+            });
+            elA.innerHTML = html;
+        }
+
+        /* Les actualités publiées par l'établissement, et les fichiers qui y
+           sont joints. */
+        function renderNotifications(d) {
+            var elN = el('pjwnotif' + ID);
+            if (!elN) return;
+            if (VIS && VIS.notifications === false) {
+                var pane = el('notif' + ID); if (pane) pane.style.display = 'none';
+                return;
             }
             var notifs = d.notifications || [];
-            if (notifs.length) {
-                html += '<div class="dv-section-title">Notifications Pronote</div>';
-                notifs.forEach(function (n) {
-                    var unread = (n.lu === false || n.lu === 0);
-                    html += '<div class="pj-notif-row' + (unread ? ' pj-notif-unread' : '') + '">' +
-                        '<div class="pj-notif-head"><span class="pj-notif-author">' + esc(n.auteur || '—') + '</span>' +
-                        '<span class="pj-notif-date">' + esc(n.creation || '') + '</span></div>' +
-                        '<div class="pj-notif-subject">' + esc(n.sujet || '') + '</div></div>';
-                });
+            if (!notifs.length) {
+                elN.innerHTML = '<div class="p-empty">Aucune notification</div>';
+                return;
             }
-            elA.innerHTML = html || '<div class="p-empty">Aucune alerte</div>';
+            var html = '';
+            notifs.forEach(function (n) {
+                var unread = (n.lu === false || n.lu === 0);
+                html += '<div class="pj-notif-row' + (unread ? ' pj-notif-unread' : '') + '">' +
+                    '<div class="pj-notif-head"><span class="pj-notif-author">' + esc(n.auteur || '—') + '</span>' +
+                    '<span class="pj-notif-date">' + esc(n.creation || '') + '</span></div>' +
+                    '<div class="pj-notif-subject">' + esc(n.sujet || '') + '</div>' +
+                    piecesJointes(n) +
+                    '</div>';
+            });
+            elN.innerHTML = html;
         }
 
         /* ─── COMPÉTENCES (v1.2.0) ────────────────────────── */
@@ -1882,8 +2476,53 @@
         }
 
         /* ─── RENDU GLOBAL ────────────────────────────────── */
+        /* Bandeau d'état — voir ProJote.class.php : quand un cycle échoue, le
+           blob widget_json n'est pas réécrit et le widget continue d'afficher
+           les données du dernier cycle réussi. Sans ce bandeau, rien ne les
+           distingue de données fraîches. */
+        function renderBanner(d) {
+            var box = el('pjwban' + ID);
+            if (!box) return;
+            var a = d && d.alerte;
+            if (!a || !a.message) { box.style.display = 'none'; return; }
+
+            var attendre = (a.action === 'attendre');
+            box.className = 'pj-banner' + (attendre ? ' pj-banner-wait' : '');
+
+            // Le titre dit la conséquence — ce que l'utilisateur constate —
+            // plutôt que la cause technique, qui est donnée en dessous.
+            var titre = attendre
+                ? 'Collecte en pause'
+                : 'Données non mises à jour';
+            var sous = esc(a.message);
+            if (a.depuis) sous += ' · depuis le ' + esc(formatDepuis(a.depuis));
+            if (!attendre) {
+                sous += ' · le compte doit être revalidé dans la configuration '
+                    + 'de l\'équipement si les cycles suivants échouent aussi';
+            }
+
+            box.innerHTML =
+                '<span class="pj-banner-ico"><i class="fas fa-' +
+                (attendre ? 'hourglass-half' : 'exclamation-triangle') + '"></i></span>' +
+                '<span class="pj-banner-txt">' +
+                '<div class="pj-banner-title">' + esc(titre) + '</div>' +
+                '<div class="pj-banner-sub">' + sous + '</div>' +
+                '</span>';
+            box.style.display = 'flex';
+        }
+
+        /* « 2026-09-15 07:24:18 » → « 15/09 à 07:24 ». Rendu au moment de
+           l'affichage, comme les échéances de devoirs : un widget resté ouvert
+           ne doit pas figer une date relative. */
+        function formatDepuis(s) {
+            var m = String(s || '').match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
+            if (!m) return String(s || '');
+            return m[3] + '/' + m[2] + ' à ' + m[4] + ':' + m[5];
+        }
+
         function render(d, ts) {
             if (!d || typeof d !== 'object') return;
+            renderBanner(d);
             renderHeader(d, ts);
             renderEDT(d);
             renderNotesBar(d);
@@ -1891,14 +2530,17 @@
             renderAbsences(d);
             renderRetards(d);
             renderPunitions(d);
+            renderEvenements(d);
             renderDevoirs(d);
+            renderCours(d);
             // v1.0.1
             renderMenu(d);
             renderMessages(d);
             renderProchainDS(d);
             // v1.1.0
             renderStats();
-            renderAlertes(d);
+            renderEvenementsProjote(d);
+            renderNotifications(d);
             // v1.2.0
             renderCompetences(d);
             // Masquer les boutons d'onglets des sections non visibles
@@ -1906,7 +2548,7 @@
             if (tabsEl) {
                 var btnMap = {
                     'abs': VIS.absences, 'ret': VIS.retards, 'pun': VIS.punitions,
-                    'notes': VIS.notes, 'dv': VIS.devoirs,
+                    'notes': VIS.notes, 'dv': VIS.devoirs, 'cours': VIS.contenu_cours !== false,
                     'menu': VIS.menu !== false, 'msg': VIS.messages !== false,
                     'stats': VIS.stats !== false, 'alertes': VIS.alertes !== false,
                     'comp': VIS.competences !== false
@@ -1922,16 +2564,24 @@
             setBadge('pjwbabs' + ID, d.nb_absences);
             setBadge('pjwbret' + ID, d.nb_retards);
             setBadge('pjwbpun' + ID, d.nb_punitions);
+            // v1.7.1 : badge du carnet
+            setBadge('pjwbevt' + ID, d.nb_evenements);
             var dvCount = ((d.devoirs || []).concat(d.devoirs_demain || [])).filter(function (dv) { return !dv.done; }).length;
             setBadge('pjwbdv' + ID, dvCount);
+            // Contenus des séances du jour : ce qu'il y a de neuf à lire en
+            // rentrant. Toute la semaine ferait un badge toujours allumé.
+            var now = new Date();
+            var auj = now.getFullYear() + '-' + ('0' + (now.getMonth() + 1)).slice(-2) + '-' + ('0' + now.getDate()).slice(-2);
+            setBadge('pjwbcours' + ID, (d.contenus_cours || []).filter(function (c) { return c.date_iso === auj; }).length);
             // v1.0.1 : badges menus et messages non lus
             setBadge('pjwbmenu' + ID, d.Nb_menus_semaine);
             setBadge('pjwbmsg' + ID, d.Nb_messages_non_lus);
-            // v1.1.0 : badge alertes = notifications Pronote non lues
+            // Le badge des non-lues suit les actualités, pas les évènements.
             var unreadNotifs = (d.notifications || []).filter(function (n) {
                 return n.lu === false || n.lu === 0;
             }).length;
-            setBadge('pjwbalertes' + ID, unreadNotifs);
+            setBadge('pjwbnotif' + ID, unreadNotifs);
+            setBadge('pjwbalertes' + ID, (d.events || []).length);
             // v1.2.0 : badge nombre d'évaluations par compétences
             setBadge('pjwbcomp' + ID, (d.competences || []).length);
         }

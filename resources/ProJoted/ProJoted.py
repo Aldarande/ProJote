@@ -24,6 +24,64 @@
 # Pluugin Jeedom Template : https://github.com/jeedom/plugin-template
 ### ###
 
+"""ProJoted.py — Le démon du plugin : ce qui tourne en permanence.
+
+Jeedom ne parle pas à Pronote. Il parle à ce programme, qui reste allumé et
+s'en charge. Voici le trajet complet d'une mise à jour, de l'horloge de Jeedom
+jusqu'aux commandes affichées à l'écran.
+
+    ProJote::cronHourly() ─ PHP, toutes les heures
+              │  ouvre une connexion TCP sur 127.0.0.1:55369
+              ▼
+        read_socket()  ─ dépose le message dans _work_queue
+              │
+              ▼
+        _worker_loop() ─ UN seul thread, les équipements l'un après l'autre
+              │
+              ▼
+        process_message()
+              ├─ 1. se connecte à Pronote (jeton, ou identifiants en démo)
+              ├─ 2. collecter() relève les treize onglets  ──► collecteurs.py
+              ├─ 3. compare au cycle précédent pour les nouveautés
+              └─ 4. renvoie le tout à Jeedom en HTTP  ──────► jeeProJote.php
+                                                                    │
+                                              checkAndUpdateCmd()  ─┘
+
+Trois décisions de structure méritent d'être connues avant de lire la suite.
+
+**Un seul thread de travail, pas un par équipement.** Les journaux d'un cycle
+restent lisibles de bout en bout, et deux enfants du même établissement ne
+sollicitent jamais Pronote en même temps — ce qui compte, Pronote suspendant
+l'adresse IP des installations qu'il juge trop bavardes. Le prix à payer est
+qu'un compte injoignable retarde les suivants : d'où le délai d'abandon de
+``_run_with_timeout()`` et le ``_watchdog_loop()`` qui surveille le worker.
+
+**Le jeton de connexion tourne à chaque authentification.** Pronote n'accepte
+que le dernier émis. C'est la contrainte qui explique le plus de code ici :
+``RenewToken()`` appelé en toute fin de cycle et non au début, le module
+``token_secours`` qui range une copie sur disque, et le disjoncteur de
+``check_and_update_failed_attempts()`` qui cesse d'insister quand un jeton est
+définitivement refusé.
+
+**Aucun collecteur ne doit faire tomber le cycle.** Chacun rattrape ses erreurs
+et rend une structure vide ; ``collecter()`` pose un second filet par onglet. La
+seule exception traverse volontairement : ``SuspensionIP`` hérite de
+``BaseException`` pour arrêter net un cycle dont chaque requête supplémentaire
+aggraverait le blocage.
+
+Ce fichier ne garde que le démon proprement dit. Le reste vit à côté :
+
+    collecteurs.py        les treize onglets Pronote
+    format_pronote.py     mise en forme des objets pronotepy
+    analyse_scolaire.py   moyennes, tendances, prochains DS, nouveautés
+    periodes_scolaires.py périodes, vacances, année scolaire
+    presence_pronote.py   mémoire des refus de l'onglet Présence
+    cadence.py            à quelle fréquence chaque onglet est relevé
+    secret_jeedom.py      déchiffrement des secrets transmis par Jeedom
+    pronote_compat.py     correctifs de compatibilité pronotepy
+    pronote_errors.py     reconnaissance des erreurs Pronote, codes de sortie
+    token_secours.py      copie de secours du jeton de connexion
+"""
 
 import contextlib
 
@@ -48,8 +106,6 @@ try:
     import json
     import argparse
     import base64
-    import binascii
-    import importlib
     import requests
     import threading
 
@@ -108,9 +164,83 @@ try:
 
     from LoginConnect import writedataPronotepy
 
-    # Chiffrement du password
-    import hashlib
-    from Crypto.Cipher import AES
+    # Détection des suspensions d'IP par Pronote (module local, stdlib uniquement).
+    from pronote_demo import est_compte_demo
+    import cadence
+    import collecteurs  # noqa: F401 - façade
+    from collecteurs import (  # noqa: F401 - façade
+        DEVOIRS_FENETRE_DEFAUT,
+        DEVOIRS_FENETRE_MAX,
+        Emploidutemps,
+        _fenetre_devoirs,
+        absences,
+        devoirs,
+        evaluations,
+        evenements_vie_scolaire,
+        ical,
+        menus,
+        messages,
+        notes,
+        notifications,
+        process_homework,
+        punitions,
+        retards,
+    )
+
+    # ── Modules extraits du démon en v1.6.0 ──────────────────────────────────
+    #
+    # Les noms sont réimportés ici plutôt que d'être appelés par leur module :
+    # ProJoted reste la façade du démon. Les collecteurs y font référence sans
+    # préfixe, et les tests passent par la fixture `daemon`, qui est ce module.
+    # Les faire disparaître d'ici obligerait à réécrire les appels et les tests
+    # pour un découpage qui, lui, ne change aucun comportement.
+    #
+    # Certains ne sont donc pas utilisés par le code restant de ce fichier :
+    # c'est le propre d'une réexportation, d'où les noqa.
+    import analyse_scolaire  # noqa: F401 - façade
+    import format_pronote  # noqa: F401 - façade
+    import periodes_scolaires  # noqa: F401 - façade
+    import presence_pronote  # noqa: F401 - façade
+    from analyse_scolaire import (  # noqa: F401 - façade
+        DS_HORIZON_JOURS,
+        compute_deltas,
+        compute_moyenne_generale,
+        detect_next_evaluations,
+        detect_subject_trends,
+        format_new_devoir_label,
+        format_new_note_label,
+    )
+    from format_pronote import (  # noqa: F401 - façade
+        _information_content,
+        _menu_labels,
+        _menu_to_html_row,
+        _menu_to_text,
+        _safe_attr,
+        _truncate,
+        build_cours_data,
+        build_menu_data,
+        cours_affiche_from_lesson,
+    )
+    from periodes_scolaires import _periodes_couvrantes, periodes  # noqa: F401
+    import pieces_jointes  # noqa: F401 - passé au collecteur des notifications
+    from presence_pronote import (  # noqa: F401 - façade
+        _erreur_de_refus,
+        _motif_de_refus,
+        _noter_refus_presence,
+        _oublier_refus_presence,
+        _presence_deja_refusee,
+        _presence_refusee,
+        _refus_de_presence,
+    )
+    from pronote_errors import (
+        MOTIF_DELAI,
+        SuspensionIP,
+        ip_suspension_reason,
+        is_authentification_refusee,
+        is_ip_suspension_error,
+        message_injoignable,
+    )
+
 except ImportError as e:
     logging.error("Error: importing module lig.%s - %s ", e.__traceback__.tb_lineno, e)
     sys.exit(1)
@@ -147,9 +277,21 @@ _worker_eq_id = None  # équipement actuellement traité
 
 
 def _equipement_en_cours():
-    """Identifiant de l'équipement en cours de traitement (pour token_secours)."""
+    """Identifiant de l'équipement en cours de traitement.
+
+    Le démon traite les équipements l'un après l'autre et le sait seul. Deux
+    modules en ont besoin sans devoir dépendre du démon : token_secours, pour
+    ranger le jeton dans le bon dossier, et collecteurs, pour mémoriser un refus
+    de l'onglet Présence au nom du bon équipement. Tous deux le reçoivent par
+    injection plutôt que par import.
+    """
     with _worker_state_lock:
         return _worker_eq_id
+
+
+# Injecté dès l'import, et non au démarrage du démon : les collecteurs sont
+# éprouvés sans démon, le câblage doit être vrai là aussi.
+collecteurs.installer(_equipement_en_cours)
 _worker_eq_start = None  # horodatage de début du traitement en cours
 _worker_state_lock = threading.Lock()
 
@@ -168,6 +310,63 @@ _pidfile = "/tmp/ProJoted.pid"
 _cycle = 0.3
 _socket_port = 55369
 _data_dir = "/var/www/html/plugins/ProJote/data"
+
+
+# ── Masquage des secrets dans les journaux ───────────────────────────────────
+# Le message que Jeedom envoie au démon porte les identifiants Pronote en clair :
+# TokenUsername, TokenPassword, TokenId, TokenUuid. Il était journalisé entier à
+# chaque cycle, deux fois — par le framework Jeedom (jeedom.py, « Message read
+# from socket », en INFO) et par read_socket() ici même, en DEBUG. Or le mode
+# debug est précisément celui qu'on active pour diagnostiquer un problème de
+# connexion : les journaux transmis pour demander de l'aide contenaient donc les
+# secrets du compte.
+#
+# Le filtre est posé sur les handlers plutôt que sur les appels : il couvre les
+# deux sites, dont celui du framework Jeedom — code vendoré, non maintenu ici
+# (cf. ruff.toml) — et tout site futur, sans avoir à les recenser.
+_CLES_SECRETES = (
+    "TokenPassword",
+    "TokenUsername",
+    "TokenId",
+    "TokenUuid",
+    "jetonConnexionAppliMobile",
+    "jeton",
+    "password",
+    "login",
+)
+
+# Reconnaît « "clé": "valeur" » comme « 'clé': 'valeur' » : le message traverse
+# les journaux tantôt en JSON (framework Jeedom), tantôt en repr Python (démon).
+_MOTIF_SECRET = _re.compile(
+    r"(?P<avant>['\"](?:%s)['\"]\s*:\s*)['\"][^'\"]*['\"]" % "|".join(_CLES_SECRETES)
+)
+
+
+class _FiltreSecrets(logging.Filter):
+    """Remplace la valeur des clés sensibles par « *** » dans tout message."""
+
+    def filter(self, record):
+        try:
+            texte = record.getMessage()
+        except Exception:
+            # Un enregistrement mal formé ne doit pas faire disparaître la ligne :
+            # mieux vaut la laisser passer telle quelle que perdre la trace.
+            return True
+        masque = _MOTIF_SECRET.sub(r'\g<avant>"***"', texte)
+        if masque != texte:
+            # msg pré-formaté et args vidés : sinon logging réappliquerait les
+            # arguments d'origine, secrets compris, au moment de l'émission.
+            record.msg = masque
+            record.args = ()
+        return True
+
+
+def installer_filtre_secrets():
+    """Pose le filtre sur les handlers du logger racine (idempotent)."""
+    racine = logging.getLogger()
+    for handler in racine.handlers:
+        if not any(isinstance(f, _FiltreSecrets) for f in handler.filters):
+            handler.addFilter(_FiltreSecrets())
 
 
 def send_jeedom_message(message, message_type="error"):
@@ -226,37 +425,272 @@ def send_jeedom_message(message, message_type="error"):
         return False
 
 
-def my_decrypt(data, passphrase=None):
-    """
-    Déchiffre des données AES-256-CBC chiffrées par my_encrypt() côté PHP.
+# ── Suspension temporaire de l'adresse IP par Pronote ────────────────────────
+# Pronote limite le nombre de connexions par adresse IP. Au-delà, il suspend
+# l'IP : pronotepy lève « Your IP address is suspended. » ou l'erreur 25
+# (« Exceeded max authorization requests »). Continuer à interroger Pronote
+# pendant ce blocage ne fait que le prolonger.
+#
+# On ouvre donc une FENÊTRE DE PAUSE GLOBALE (et non par équipement) : l'IP est
+# commune à toute la box, un seul compte suspendu suspend tous les autres. Tant
+# que la fenêtre court, le démon ne contacte plus Pronote du tout.
+#
+# La durée double à chaque nouvelle suspension (30 min → 1 h → 2 h…, plafond
+# 6 h), puis repart à la durée de base après 24 h sans incident. La fenêtre est
+# persistée sur disque : sans cela, un redémarrage du démon relancerait les
+# requêtes immédiatement et prolongerait la suspension.
+_IP_SUSPENSION_BASE_DELAY = 1800  # 30 min pour la 1re suspension
+_IP_SUSPENSION_MAX_DELAY = 21600  # plafond : 6 h
+_IP_SUSPENSION_LEVEL_RESET = 86400  # 24 h sans suspension → retour à 30 min
 
-    Si aucune passphrase n'est fournie, la clé est dérivée de l'API key Jeedom
-    via SHA-256 (produit 64 hex chars = 32 octets), assurant la cohérence PHP↔Python.
-    Format attendu : base64(JSON({iv: base64, data: base64}))
+_ip_suspension_lock = threading.Lock()
+# until : fin de la fenêtre (epoch) — level : nombre de suspensions consécutives
+# last  : horodatage de la dernière suspension (sert au retour au niveau 1)
+_ip_suspension = {"until": 0.0, "level": 0, "last": 0.0}
 
-    Audit sécurité (P2c, juin 2026) — dérivation de clé jugée correcte :
-    la clé dérive de l'API key Jeedom, secret ALÉATOIRE à forte entropie généré
-    par le core (pas un ID, une constante ou un nom prévisible). SHA-256 comme
-    KDF est approprié pour une entrée à forte entropie ; PBKDF2 n'apporterait
-    un gain que pour étirer un secret faible (mot de passe humain), ce qui n'est
-    pas le cas ici. Limite connue (acceptée, cf. SECURITY-AUDIT.md) : CBC sans
-    authentification (pas de HMAC/GCM) — le déchiffrement est local, sans oracle
-    exposé à un attaquant réseau.
-    """
-    if passphrase is None:
-        passphrase = hashlib.sha256(_apikey.encode()).hexdigest()
+
+def _ip_suspension_file():
+    """Chemin du fichier de persistance de la fenêtre de pause."""
+    return os.path.join(_data_dir, "ip_suspension.json")
+
+
+def _save_ip_suspension():
+    """Écrit la fenêtre courante sur disque. À appeler sous _ip_suspension_lock."""
     try:
-        unpad = lambda s: s[: -s[-1]]
-        key = binascii.unhexlify(passphrase)
-        encrypted = json.loads(base64.b64decode(data).decode("ascii"))
-        encrypted_data = base64.b64decode(encrypted["data"])
-        iv = base64.b64decode(encrypted["iv"])
-        cipher = AES.new(key, AES.MODE_CBC, iv)
-        decrypted = cipher.decrypt(encrypted_data)
-        return unpad(decrypted).decode("ascii").rstrip()
+        path = _ip_suspension_file()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(_ip_suspension, f)
     except Exception as e:
-        logging.error("Cannot decrypt datas: %s", e)
-        exit(1)
+        logging.warning("Écriture de l'état de suspension d'IP impossible : %s", e)
+
+
+def load_ip_suspension():
+    """Recharge la fenêtre de pause depuis le disque au démarrage du démon."""
+    try:
+        with open(_ip_suspension_file(), "r") as f:
+            data = json.load(f)
+        with _ip_suspension_lock:
+            _ip_suspension["until"] = float(data.get("until", 0) or 0)
+            _ip_suspension["level"] = int(data.get("level", 0) or 0)
+            _ip_suspension["last"] = float(data.get("last", 0) or 0)
+            remaining = _ip_suspension["until"] - time.time()
+        if remaining > 0:
+            logging.warning(
+                "Suspension d'IP Pronote toujours active au démarrage du démon : "
+                "aucune requête ne sera envoyée avant %s (%d min).",
+                datetime.datetime.fromtimestamp(
+                    time.time() + remaining
+                ).strftime("%H:%M"),
+                int(remaining // 60) + 1,
+            )
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logging.warning("Lecture de l'état de suspension d'IP impossible : %s", e)
+
+
+def ip_suspension_remaining():
+    """Secondes restantes avant la fin de la fenêtre de pause (0 si aucune)."""
+    with _ip_suspension_lock:
+        remaining = _ip_suspension["until"] - time.time()
+    return int(remaining) if remaining > 0 else 0
+
+
+def notify_ip_suspension(eqLogicId, until, delay, level, exc=None):
+    """Informe Jeedom de la fenêtre de pause.
+
+    Le PHP (jeeProJote.php) enregistre la fenêtre, alimente le centre de
+    messages et met à jour la commande « Statut_Connexion ».
+    """
+    if not eqLogicId:
+        return
+    try:
+        jeedom_com.send_change_immediate(
+            {
+                "CmdId": eqLogicId,
+                "connection_status": "ip_suspended",
+                "error": ip_suspension_reason(exc),
+                "ip_suspended_until": int(until),
+                "ip_suspended_delay": int(delay),
+                "ip_suspended_level": int(level),
+            }
+        )
+    except Exception as e:
+        logging.warning(
+            "Notification de suspension d'IP non transmise à Jeedom : %s", e
+        )
+
+
+def trigger_ip_suspension(eqLogicId="", exc=None):
+    """Ouvre la fenêtre de pause après une suspension d'IP détectée.
+
+    Si une fenêtre est déjà ouverte (un second équipement tombe sur la même
+    suspension), on ne ré-escalade pas la durée : on se contente de rappeler
+    l'échéance en cours à Jeedom.
+
+    Args:
+        eqLogicId: équipement à l'origine de la détection (pour la notification)
+        exc: exception pronotepy d'origine
+
+    Returns:
+        int: durée restante de la fenêtre, en secondes.
+    """
+    now = time.time()
+    with _ip_suspension_lock:
+        already_open = _ip_suspension["until"] > now
+        if not already_open:
+            # 24 h sans suspension → on repart de la durée de base.
+            if now - _ip_suspension["last"] > _IP_SUSPENSION_LEVEL_RESET:
+                _ip_suspension["level"] = 0
+            _ip_suspension["level"] += 1
+            delay = min(
+                _IP_SUSPENSION_BASE_DELAY * (2 ** (_ip_suspension["level"] - 1)),
+                _IP_SUSPENSION_MAX_DELAY,
+            )
+            _ip_suspension["until"] = now + delay
+            _ip_suspension["last"] = now
+            _save_ip_suspension()
+        until = _ip_suspension["until"]
+        level = _ip_suspension["level"]
+        delay = int(until - now)
+
+    if not already_open:
+        logging.error(
+            "%s. Toutes les requêtes Pronote sont suspendues pendant %d min "
+            "(reprise à %s) pour laisser le blocage se lever.",
+            ip_suspension_reason(exc),
+            delay // 60,
+            datetime.datetime.fromtimestamp(until).strftime("%H:%M"),
+        )
+    notify_ip_suspension(eqLogicId, until, delay, level, exc)
+    return delay
+
+
+_garde_suspension_installee = False
+
+
+def _installer_garde_suspension():
+    """Empêche pronotepy de se ré-authentifier en boucle sur une IP suspendue.
+
+    Toute erreur Pronote qui n'est pas ``ExpiredObject`` pousse pronotepy à
+    jeter la session et à en rouvrir une (``ClientBase.post`` →  ``refresh()``),
+    ce qui commence par un GET de la page de connexion — précisément la requête
+    qui renvoie la page « adresse IP suspendue ». L'exception remonte ensuite au
+    collecteur, qui l'avale, et le collecteur suivant recommence : une vingtaine
+    de requêtes émises pendant le blocage qu'on cherche justement à laisser
+    retomber.
+
+    Le garde transforme cette erreur en ``SuspensionIP``, qui hérite de
+    ``BaseException`` et traverse donc les ``except Exception`` des collecteurs
+    jusqu'à ``process_message``. Le cycle s'arrête au premier échec au lieu de
+    parcourir les douze collecteurs.
+
+    ``post()`` est le seul chemin vers le réseau une fois la session ouverte
+    (``dataClasses`` l'appelle vingt-six fois), d'où ce point d'accroche unique.
+    ``ParentClient`` redéfinit la méthode — sans le garde anti-récursion de
+    ``ClientBase``, d'ailleurs — et doit donc être traité à part.
+
+    Idempotent et silencieux en cas d'échec : comme ``pronote_compat.apply()``,
+    ce correctif s'appuie sur des détails internes de pronotepy. Si une version
+    future les déplace, on veut le comportement d'origine, pas un démon qui
+    refuse de démarrer.
+    """
+    global _garde_suspension_installee
+    if _garde_suspension_installee:
+        return
+
+    def _garder(post_origine):
+        def post(self, *args, **kwargs):
+            try:
+                return post_origine(self, *args, **kwargs)
+            except SuspensionIP:
+                raise
+            except BaseException as e:
+                if is_ip_suspension_error(e):
+                    logging.error(
+                        "%s. Cycle interrompu immédiatement : poursuivre les "
+                        "collectes rallongerait la suspension.",
+                        ip_suspension_reason(e),
+                    )
+                    raise SuspensionIP(ip_suspension_reason(e)) from e
+                raise
+
+        post.__doc__ = getattr(post_origine, "__doc__", None)
+        post._projote_garde_suspension = True
+        return post
+
+    try:
+        cibles = [pronotepy.ClientBase]
+        # ParentClient redéfinit post() : l'hériter ne suffit pas.
+        if pronotepy.ParentClient.post is not pronotepy.ClientBase.post:
+            cibles.append(pronotepy.ParentClient)
+        for classe in cibles:
+            if not getattr(classe.post, "_projote_garde_suspension", False):
+                classe.post = _garder(classe.post)
+    except Exception as e:
+        logging.warning(
+            "Garde « suspension d'IP » non installé (%s: %s) : un blocage en "
+            "cours de cycle sera détecté au cycle suivant seulement.",
+            type(e).__name__,
+            e,
+        )
+        return
+
+    _garde_suspension_installee = True
+    logging.debug("Garde « suspension d'IP » installé sur pronotepy.post.")
+
+
+def clear_ip_suspension():
+    """Referme la fenêtre de pause après une connexion réussie.
+
+    Returns:
+        bool: True si une fenêtre était ouverte et vient d'être refermée.
+    """
+    with _ip_suspension_lock:
+        if not _ip_suspension["until"]:
+            return False
+        _ip_suspension["until"] = 0.0
+        _save_ip_suspension()
+    logging.info(
+        "Connexion à Pronote rétablie : fin de la pause pour suspension d'IP."
+    )
+    return True
+
+
+def notifier_injoignable(eqLogicId, exc=None, motif=None):
+    """Signale à Jeedom que Pronote n'a pas répondu, sans accuser le jeton.
+
+    Le statut ``unreachable`` est traité à part par jeeProJote.php : il affiche
+    « Pronote injoignable », n'invite pas à rescanner le QR Code et ne crée un
+    message qu'au bout de plusieurs cycles consécutifs. Le compteur du circuit
+    breaker, lui, n'est pas touché : une panne réseau ne doit pas rapprocher du
+    blocage « Token expiré. Trop de tentatives échouées ».
+
+    Args:
+        eqLogicId: équipement concerné.
+        exc: exception réseau d'origine (facultative).
+        motif: motif déjà connu de l'appelant (le timeout dur du worker).
+
+    Returns:
+        str: le message transmis, pour le journal de l'appelant.
+    """
+    message = message_injoignable(exc, motif)
+    if not eqLogicId:
+        return message
+    try:
+        jeedom_com.send_change_immediate(
+            {
+                "CmdId": eqLogicId,
+                "connection_status": "unreachable",
+                "error": message,
+            }
+        )
+    except Exception as e:
+        logging.warning(
+            "Statut « Pronote injoignable » non transmis à Jeedom : %s", e
+        )
+    return message
 
 
 def verifdossier(chemin_dossier):
@@ -281,8 +715,16 @@ def verifdossier(chemin_dossier):
 
 def Checkeleve(client, CmdId):
     try:
-        if client._selected_child == "":
-            logging.error("Aucun élève sélectionné.")
+        # `_selected_child` n'existe que sur ParentClient : pronotepy ne
+        # l'assigne nulle part ailleurs. L'accès direct levait donc une
+        # AttributeError à chaque cycle sur un compte élève, avalée par le
+        # `except` ci-dessous et journalisée comme une panne. Il n'y en a pas :
+        # un compte élève n'a pas d'enfant à sélectionner, donc rien à vérifier.
+        enfant = getattr(client, "_selected_child", None)
+        if not enfant:
+            logging.debug(
+                "Compte sans enfant sélectionné (compte élève) : rien à vérifier."
+            )
             return False
         else:
             chemin_fichier = _data_dir
@@ -310,104 +752,6 @@ def Checkeleve(client, CmdId):
             e,
         )
         return False
-
-
-def class_for_name(module_name, class_name):
-    try:
-        # Load the module, will raise ImportError if module cannot be loaded
-        m = importlib.import_module(module_name)
-        return getattr(m, class_name)
-    except ImportError as e:
-        logging.error("Error importing module %s: %s", module_name, e)
-    except AttributeError as e:
-        logging.error(
-            "Error getting class %s from module %s: %s", class_name, module_name, e
-        )
-    return None
-
-
-def cours_affiche_from_lesson(lesson_data):
-    if lesson_data.detention == True:
-        return "RETENUE"
-    try:
-        return lesson_data.subject.name if lesson_data.subject else "Repas"
-    except Exception:
-        return "Repas"
-
-
-def build_menu_data(menu):
-    """
-    Construit un dictionnaire contenant toutes les informations d'un menu Pronote.
-    Args:
-        menu (pronotepy.Menu): Un objet Menu pronotepy.
-    Returns:
-        dict: Un dictionnaire structuré avec tous les champs utiles.
-    """
-
-    def serialize_food_list(food_list):
-        if not food_list:
-            return []
-        result = []
-        for food in food_list:
-            result.append(
-                {
-                    "id": getattr(food, "id", ""),
-                    "name": getattr(food, "name", ""),
-                    "labels": [
-                        {
-                            "id": getattr(label, "id", ""),
-                            "name": getattr(label, "name", ""),
-                            "color": getattr(label, "color", ""),
-                        }
-                        for label in getattr(food, "labels", [])
-                    ],
-                }
-            )
-        return result
-
-    return {
-        "id": getattr(menu, "id", ""),
-        "name": getattr(menu, "name", ""),
-        "date": menu.date.strftime("%Y-%m-%d") if getattr(menu, "date", None) else "",
-        "is_lunch": getattr(menu, "is_lunch", False),
-        "is_dinner": getattr(menu, "is_dinner", False),
-        "first_meal": serialize_food_list(getattr(menu, "first_meal", [])),
-        "main_meal": serialize_food_list(getattr(menu, "main_meal", [])),
-        "side_meal": serialize_food_list(getattr(menu, "side_meal", [])),
-        "other_meal": serialize_food_list(getattr(menu, "other_meal", [])),
-        "cheese": serialize_food_list(getattr(menu, "cheese", [])),
-        "dessert": serialize_food_list(getattr(menu, "dessert", [])),
-    }
-
-
-def build_cours_data(lesson_data):
-    """
-    Construit un dictionnaire contenant les informations formatées d'un cours.
-    Args:
-        lesson_data (object): Un objet représentant les données d'un cours.
-    Returns:
-        dict: Un dictionnaire contenant les informations formatées du cours.
-    """
-    return {
-        "id": lesson_data.id,
-        "date_heure": lesson_data.start.strftime("%d/%m/%Y, %H:%M"),
-        "date": lesson_data.start.strftime("%d/%m/%Y"),
-        "heure": lesson_data.start.strftime("%H%M"),
-        "heure_fin": lesson_data.end.strftime("%H%M"),
-        "cours": cours_affiche_from_lesson(lesson_data),
-        "Professeur": lesson_data.teacher_name,
-        "salle": lesson_data.classroom,
-        "annulation": lesson_data.canceled,
-        "status": lesson_data.status,
-        "background_color": lesson_data.background_color,
-        "est_service_groupe": getattr(lesson_data, "estServiceGroupe", None),
-        "cahier_de_texte": getattr(lesson_data, "cahierDeTextes", None),
-        "est_retenue": getattr(lesson_data, "estRetenue", None),
-        "liste_visios": getattr(lesson_data, "listeVisios", None),
-        "dispense_eleve": getattr(lesson_data, "dispenseEleve", None),
-        "est_sortie_pedagogique": getattr(lesson_data, "estSortiePedagogique", None),
-        "est_Annule": getattr(lesson_data, "estAnnule", None),
-    }
 
 
 def download_image(url, filepath, session=None):
@@ -478,882 +822,43 @@ def write_listenfant_to_file(listenfant, filename):
         )
 
 
-def Emploidutemps(client):
-    try:
-        # Emploi du temps : aujourd'hui + 4 prochains jours scolaires (v0.9b : 1 appel batch sur 14j)
-        # Récupération  emploi du temps du jour
-        lessons_today = client.lessons(datetime.date.today())
-        data = {
-            "edt_aujourdhui": [],
-            "edt_aujourdhui_debut": "",
-            "edt_aujourdhui_fin": "",
-            "edt_aujourdhui_cancel": 0,
-        }
-        lessons_today = sorted(lessons_today, key=lambda lesson: lesson.start)
-        if lessons_today:
-            for lesson in lessons_today:
-                index = lessons_today.index(lesson)
-                if (
-                    lesson.start != lessons_today[index - 1].start
-                    or lesson.canceled != True
-                ):
-                    data["edt_aujourdhui"].append(build_cours_data(lesson))
-                if lesson.canceled == False and data["edt_aujourdhui_debut"] == "":
-                    data["edt_aujourdhui_debut"] = lesson.start.strftime("%H%M")
-                if lesson.canceled == True:
-                    data["edt_aujourdhui_cancel"] = data["edt_aujourdhui_cancel"] + 1
-            data["edt_aujourdhui_fin"] = lesson.end.strftime("%H%M")
-
-        # Récupération des 4 prochains jours scolaires (1 seul appel API sur 28 jours
-        # pour couvrir les vacances scolaires de 2 semaines)
-        try:
-            lessons_range = client.lessons(
-                datetime.date.today() + datetime.timedelta(days=1),
-                datetime.date.today() + datetime.timedelta(days=28),
-            )
-        except Exception as e:
-            logging.warning(f"Impossible de récupérer les jours suivants : {e}")
-            lessons_range = []
-
-        # Grouper les cours par date
-        days_by_date = {}
-        for lesson in lessons_range or []:
-            d = lesson.start.date() if hasattr(lesson.start, "date") else lesson.start
-            if d not in days_by_date:
-                days_by_date[d] = []
-            days_by_date[d].append(lesson)
-
-        # Prendre les 4 premières dates avec cours
-        next_school_dates = sorted(days_by_date.keys())[:4]
-
-        # Initialiser les 4 slots à vide
-        for i in range(1, 5):
-            key = f"edt_J{i}"
-            data[key] = []
-            data[f"{key}_date"] = ""
-            data[f"{key}_debut"] = ""
-            data[f"{key}_fin"] = ""
-            data[f"{key}_cancel"] = 0
-
-        # Remplir les slots disponibles
-        for i, school_date in enumerate(next_school_dates, 1):
-            key = f"edt_J{i}"
-            lessons = sorted(days_by_date[school_date], key=lambda l: l.start)
-            data[f"{key}_date"] = school_date.strftime("%d/%m/%Y")
-            for lesson in lessons:
-                index = lessons.index(lesson)
-                if lesson.start != lessons[index - 1].start or lesson.canceled != True:
-                    lesson_to_append = build_cours_data(lesson)
-                    lesson_to_append["index"] = index
-                    data[key].append(lesson_to_append)
-                if lesson.canceled == True:
-                    data[f"{key}_cancel"] += 1
-                if lesson.canceled == False and data[f"{key}_debut"] == "":
-                    data[f"{key}_debut"] = lesson.start.strftime("%H%M")
-            if lessons:
-                data[f"{key}_fin"] = lessons[-1].end.strftime("%H%M")
-
-        # Rétro-compatibilité : edt_prochainjour = J1
-        data["edt_prochainjour"] = data["edt_J1"]
-        data["edt_prochainjour_date"] = data["edt_J1_date"]
-        data["edt_prochainjour_debut"] = data["edt_J1_debut"]
-        data["edt_prochainjour_fin"] = data["edt_J1_fin"]
-        data["edt_prochainjour_cancel"] = data["edt_J1_cancel"]
-
-        # Tableau compact pour le widget (évite de répliquer les données)
-        data["edt_next_days"] = []
-        for i in range(1, 5):
-            key = f"edt_J{i}"
-            if data[f"{key}_date"]:
-                data["edt_next_days"].append(
-                    {
-                        "cours": data[key],
-                        "date": data[f"{key}_date"],
-                        "debut": data[f"{key}_debut"],
-                        "fin": data[f"{key}_fin"],
-                        "cancel": data[f"{key}_cancel"],
-                    }
-                )
-
-        # Récupération emploi du jour courant (date spécifique)
-        lessons_specific = client.lessons(datetime.date.today())
-        lessons_specific = sorted(lessons_specific, key=lambda lesson: lesson.start)
-
-        data["edt_date_specific"] = []
-        if lessons_specific:
-            for lesson in lessons_specific:
-                index = lessons_specific.index(lesson)
-                if lesson.start == lessons_specific[index - 1].start:
-                    lesson.num
-                else:
-                    lesson_to_append = build_cours_data(lesson)
-                    lesson_to_append["index"] = index
-                    lesson_to_append["num"] = lesson.num
-                    data["edt_date_specific"].append(lesson_to_append)
-
-        # Récupération  emploi du temps global de la période en cours
-        try:
-            lessons_full = client.lessons(
-                client.current_period.start, datetime.date.today()
-            )
-        except Exception as e:
-            logging.error(f"Erreur lors de l'accès à l'emploi du temps global : {e}")
-            lessons_full = []
-        lessons_full = sorted(lessons_full, key=lambda lesson: lesson.start)
-
-        # data["edt_period_full"] = []
-        # data["edt_absent_full"] = []
-        data["edt_Cours_canceled"] = 0
-        if lessons_full:
-            for lesson in lessons_full:
-                # lesson_to_append = build_cours_data(lesson)
-                # lesson_to_append["index"] = index
-                # lesson_to_append["num"] = lesson.num
-                # data["edt_period_full"].append(lesson_to_append)
-                if lesson.canceled == True:
-                    # data["edt_absent_full"].append(lesson_to_append)
-                    data["edt_Cours_canceled"] += 1
-        return data
-    except Exception as e:
-        line_number = e.__traceback__.tb_lineno if e.__traceback__ else "unknown"
-        error_msg = f"Erreur lors de la récupération de l'emploi du temps : ligne {line_number} - {str(e)}"
-        logging.error(error_msg)
-        return {"error": error_msg}
-
-
-def _menu_to_text(menu_data):
-    """Convertit un menu sérialisé (build_menu_data) en chaîne lisible.
-
-    Format : "Entrée · Plat · Accompagnement · Fromage · Dessert"
-    Les sections vides sont omises. Renvoie "" si aucun aliment.
-    """
-    sections = []
-    for key in ("first_meal", "main_meal", "side_meal", "cheese", "dessert", "other_meal"):
-        items = menu_data.get(key) or []
-        names = [str(item.get("name", "")).strip() for item in items if item.get("name")]
-        names = [n for n in names if n]
-        if names:
-            sections.append(", ".join(names))
-    return " · ".join(sections)
-
-
-def _menu_labels(menu_data):
-    """Liste dédupliquée des labels/allergènes d'un menu (dans l'ordre d'apparition).
-
-    Les labels Pronote (Bio, Local, Porc, Allergènes…) sont déjà sérialisés par
-    build_menu_data sous chaque aliment. On les agrège au niveau du menu pour
-    un affichage compact dans le widget.
-    """
-    seen = []
-    for key in ("first_meal", "main_meal", "side_meal", "cheese", "dessert", "other_meal"):
-        for item in menu_data.get(key) or []:
-            for label in item.get("labels") or []:
-                name = str(label.get("name", "")).strip()
-                if name and name not in seen:
-                    seen.append(name)
-    return seen
-
-
-def _menu_to_html_row(menu_data):
-    """Une ligne HTML compacte représentant un menu pour le widget."""
-    import html as _html_mod
-
-    date_iso = menu_data.get("date", "")
-    is_lunch = menu_data.get("is_lunch", False)
-    is_dinner = menu_data.get("is_dinner", False)
-    repas_label = "🍽️ Midi" if is_lunch else ("🌙 Soir" if is_dinner else "🍴 Repas")
-    text = _menu_to_text(menu_data) or "—"
-
-    # Labels / allergènes (Bio, Local, Porc…) en puces discrètes.
-    labels = _menu_labels(menu_data)
-    labels_html = ""
-    if labels:
-        chips = "".join(
-            f'<span class="pj-menu-label">{_html_mod.escape(name)}</span>' for name in labels
-        )
-        labels_html = f'<span class="pj-menu-labels">{chips}</span>'
-
-    return (
-        f'<div class="pj-menu-row">'
-        f'<span class="pj-menu-date">{_html_mod.escape(date_iso)}</span>'
-        f'<span class="pj-menu-type">{_html_mod.escape(repas_label)}</span>'
-        f'<span class="pj-menu-text">{_html_mod.escape(text)}</span>'
-        f"{labels_html}"
-        f"</div>"
-    )
-
-
-def menus(client):
-    """Collecte les menus cantine sur 7 jours et construit les agrégats widget.
-
-    Retourne un dict avec :
-      - menu_midi_aujourdhui : texte lisible du menu de midi du jour (ou "")
-      - menu_midi_demain     : idem pour le lendemain
-      - menu_semaine         : HTML compact des 7 prochains jours
-      - Nb_menus_semaine     : nombre de menus dans la fenêtre
-      - menus_brut           : liste complète des menus sérialisés (build_menu_data)
-
-    pronotepy v2.14+ : client.menus(date_from, date_to=None) → List[Menu]
-    En cas d'erreur, retourne un dict avec clé 'error' et valeurs neutres
-    (pattern d'isolation des erreurs par feature, cf. notes, devoirs…).
-    """
-    today = datetime.date.today()
-    week_end = today + datetime.timedelta(days=7)
-    empty = {
-        "menu_midi_aujourdhui": "",
-        "menu_midi_demain": "",
-        "menu_semaine": "",
-        "Nb_menus_semaine": 0,
-        "menus_brut": [],
-    }
-    try:
-        menu_list = client.menus(today, week_end)
-    except TypeError:
-        # Compat ancienne signature : un seul argument
-        try:
-            menu_list = client.menus(today)
-        except Exception as e:
-            logging.error("Erreur lors de l'appel client.menus : %s", e)
-            empty["error"] = f"Erreur d'accès aux menus : {e}"
-            return empty
-    except Exception as e:
-        logging.error("Erreur lors de l'appel client.menus : %s", e)
-        empty["error"] = f"Erreur d'accès aux menus : {e}"
-        return empty
-
-    if not menu_list:
-        logging.info("Aucun menu cantine trouvé pour la fenêtre %s → %s.", today, week_end)
-        return empty
-
-    try:
-        menu_list = sorted(menu_list, key=lambda m: m.date)
-    except Exception:
-        pass
-
-    menus_brut = []
-    for menu in menu_list:
-        try:
-            menus_brut.append(build_menu_data(menu))
-        except Exception as e:
-            logging.error("Erreur sérialisation menu : %s", e)
-
-    tomorrow = today + datetime.timedelta(days=1)
-    today_iso = today.strftime("%Y-%m-%d")
-    tomorrow_iso = tomorrow.strftime("%Y-%m-%d")
-
-    menu_midi_today = ""
-    menu_midi_tomorrow = ""
-    for m in menus_brut:
-        if not m.get("is_lunch"):
-            continue
-        if m.get("date") == today_iso and not menu_midi_today:
-            menu_midi_today = _menu_to_text(m)
-        elif m.get("date") == tomorrow_iso and not menu_midi_tomorrow:
-            menu_midi_tomorrow = _menu_to_text(m)
-
-    menu_semaine_html = "".join(_menu_to_html_row(m) for m in menus_brut)
-
-    return {
-        "menu_midi_aujourdhui": menu_midi_today,
-        "menu_midi_demain": menu_midi_tomorrow,
-        "menu_semaine": menu_semaine_html,
-        "Nb_menus_semaine": len(menus_brut),
-        "menus_brut": menus_brut,
-    }
-
-
-def _truncate(text, max_len=200):
-    """Tronque proprement un texte avec ellipse."""
-    if not text:
-        return ""
-    text = str(text).strip()
-    if len(text) <= max_len:
-        return text
-    return text[: max_len - 1].rstrip() + "…"
-
-
-def _safe_attr(obj, *names, default=""):
-    """Renvoie le premier attribut existant et non-vide parmi `names`.
-
-    Utile pour pronotepy qui peut renommer/déplacer des attributs entre versions.
-    """
-    for name in names:
-        try:
-            val = getattr(obj, name, None)
-            if val not in (None, ""):
-                return val
-        except Exception:
-            continue
-    return default
-
-
-def _information_content(notif):
-    """Contenu texte d'une information Pronote, quelle que soit la version de pronotepy.
-
-    pronotepy <= 2.14 exposait `Information.content` comme une propriété (le texte
-    était déjà chargé). Depuis 2.15, c'est une méthode : le contenu est récupéré à
-    la demande par une requête supplémentaire vers Pronote. Sans ce garde-fou, le
-    widget recevait l'objet méthode lui-même (non sérialisable en JSON).
-    """
-    try:
-        content = getattr(notif, "content", "")
-        return content() if callable(content) else content
-    except Exception as e:
-        logging.warning(
-            "Contenu de l'information « %s » non récupéré : %s",
-            _safe_attr(notif, "title", default="?"),
-            e,
-        )
-        return ""
-
-
-def messages(client):
-    """Collecte les discussions Pronote (messagerie) et construit les agrégats widget.
-
-    Retourne un dict avec :
-      - Nb_messages_non_lus       : compteur entier
-      - dernier_message_expediteur: nom du créateur du dernier message
-      - dernier_message_sujet     : objet (sujet) du dernier message
-      - dernier_message_date      : date formatée dd/mm/yyyy HH:MM
-      - dernier_message_extrait   : contenu tronqué (200 caractères)
-      - messages_html             : liste HTML compacte des discussions pour widget
-      - Nb_messages               : compteur total des discussions visibles
-      - messages_brut             : liste structurée des discussions
-
-    pronotepy : Client.discussions() → List[Discussion]
-    Pattern d'isolation des erreurs (cf. menus, notes…).
-    """
-    import html as _html_mod
-
-    empty = {
-        "Nb_messages": 0,
-        "Nb_messages_non_lus": 0,
-        "dernier_message_expediteur": "",
-        "dernier_message_sujet": "",
-        "dernier_message_date": "",
-        "dernier_message_extrait": "",
-        "messages_html": "",
-        "messages_brut": [],
-    }
-
-    try:
-        # ParentClient peut nécessiter de cibler l'enfant sélectionné. Le client.discussions()
-        # fonctionne sur le client courant (élève direct ou child sélectionné via _selected_child).
-        discussions = client.discussions()
-    except AttributeError:
-        logging.info("pronotepy : client.discussions() indisponible — messagerie ignorée.")
-        return empty
-    except Exception as e:
-        logging.error("Erreur lors de l'accès aux discussions Pronote : %s", e)
-        empty["error"] = f"Erreur d'accès à la messagerie : {e}"
-        return empty
-
-    if not discussions:
-        logging.info("Aucune discussion Pronote retournée.")
-        return empty
-
-    messages_brut = []
-    for disc in discussions:
-        try:
-            subject = _safe_attr(disc, "subject", default="(sans objet)")
-            creator = _safe_attr(disc, "creator", "sender", default="")
-            # Date du dernier message — selon pronotepy, attribut date ou date_last_message
-            raw_date = _safe_attr(disc, "date", "date_last_message", default=None)
-            date_str = ""
-            date_sort = ""  # Clé de tri chronologique (ISO ou epoch string)
-            if raw_date:
-                try:
-                    date_str = raw_date.strftime("%d/%m/%Y %H:%M")
-                except Exception:
-                    date_str = str(raw_date)
-                try:
-                    # ISO 8601 trie lexicographiquement = chronologiquement
-                    date_sort = raw_date.strftime("%Y-%m-%dT%H:%M:%S")
-                except Exception:
-                    date_sort = str(raw_date)
-
-            unread = bool(_safe_attr(disc, "unread", default=0))
-            participants_count = 0
-            try:
-                participants = _safe_attr(disc, "participants", default=[]) or []
-                participants_count = len(participants)
-            except Exception:
-                participants_count = 0
-
-            # Contenu : Discussion.messages est généralement une List[Message]
-            last_content = ""
-            try:
-                msg_list = _safe_attr(disc, "messages", default=[]) or []
-                if msg_list:
-                    last_msg = msg_list[-1]
-                    last_content = _safe_attr(last_msg, "content", "body", default="")
-            except Exception:
-                last_content = ""
-
-            messages_brut.append(
-                {
-                    "subject": str(subject),
-                    "creator": str(creator),
-                    "date": date_str,
-                    "_date_sort": date_sort,  # interne, retiré avant retour
-                    "unread": unread,
-                    "participants_count": participants_count,
-                    "extrait": _truncate(last_content, 200),
-                }
-            )
-        except Exception as e:
-            logging.error("Erreur sérialisation discussion : %s", e)
-
-    # « dernier message » = le plus récent chronologiquement, indépendamment du statut lu.
-    # Calcul avant tri d'affichage pour ne pas dépendre de l'ordre final.
-    dernier = {}
-    if messages_brut:
-        try:
-            dernier = max(messages_brut, key=lambda m: m.get("_date_sort") or "")
-        except Exception:
-            dernier = messages_brut[0]
-
-    # Tri d'affichage : non-lus d'abord, puis du plus récent au plus ancien.
-    # On utilise _date_sort (ISO 8601) qui se trie correctement lexicographiquement.
-    try:
-        messages_brut.sort(
-            key=lambda m: (0 if m["unread"] else 1, m.get("_date_sort") or ""),
-            reverse=False,
-        )
-        # Si deux messages ont le même statut lu/non-lu, on veut le plus récent en premier ;
-        # le tri ci-dessus met le plus ancien en premier dans un groupe. On inverse par groupe.
-        messages_brut = sorted(
-            messages_brut,
-            key=lambda m: (0 if m["unread"] else 1, -1),
-        )
-        # Re-trier finalement avec un comparateur composite : groupes par unread, puis date desc.
-        from functools import cmp_to_key
-
-        def _msg_cmp(a, b):
-            # Non-lus avant lus
-            ua, ub = (0 if a["unread"] else 1), (0 if b["unread"] else 1)
-            if ua != ub:
-                return ua - ub
-            # Date décroissante (plus récent en premier)
-            da, db = a.get("_date_sort") or "", b.get("_date_sort") or ""
-            if da > db:
-                return -1
-            if da < db:
-                return 1
-            return 0
-
-        messages_brut.sort(key=cmp_to_key(_msg_cmp))
-    except Exception as e:
-        logging.debug("Tri messages : %s", e)
-
-    # Nettoyage : retirer la clé interne _date_sort avant exposition
-    for m in messages_brut:
-        m.pop("_date_sort", None)
-    dernier.pop("_date_sort", None) if isinstance(dernier, dict) else None
-
-    nb_total = len(messages_brut)
-    nb_non_lus = sum(1 for m in messages_brut if m["unread"])
-
-    # HTML compact pour le widget — pattern aligné sur les autres listes
-    html_parts = []
-    for m in messages_brut:
-        unread_cls = " pj-msg-unread" if m["unread"] else ""
-        html_parts.append(
-            f'<div class="pj-msg-row{unread_cls}">'
-            f'<div class="pj-msg-head">'
-            f'<span class="pj-msg-sender">{_html_mod.escape(m["creator"]) or "—"}</span>'
-            f'<span class="pj-msg-date">{_html_mod.escape(m["date"])}</span>'
-            f"</div>"
-            f'<div class="pj-msg-subject">{_html_mod.escape(m["subject"])}</div>'
-            f'<div class="pj-msg-extract">{_html_mod.escape(m["extrait"])}</div>'
-            f"</div>"
-        )
-
-    return {
-        "Nb_messages": nb_total,
-        "Nb_messages_non_lus": nb_non_lus,
-        "dernier_message_expediteur": dernier.get("creator", ""),
-        "dernier_message_sujet": dernier.get("subject", ""),
-        "dernier_message_date": dernier.get("date", ""),
-        "dernier_message_extrait": dernier.get("extrait", ""),
-        "messages_html": "".join(html_parts),
-        "messages_brut": messages_brut,
-    }
-
-
-# ── Détection des évaluations / DS dans les devoirs ─────────────────────────
-# Pronote ne fournit pas de flag « contrôle » sur Homework. On infère via une
-# regex sur la description et le titre.
-import re as _re_eval
-
-_EVAL_PATTERN = _re_eval.compile(
-    r"\b(contr[ôo]le|DS|[ée]valuation|interro(?:gation)?|test|examen|devoir surveill[ée])\b",
-    _re_eval.IGNORECASE,
-)
-
-
-def detect_next_evaluations(all_homework, max_keep=5):
-    """Repère les devoirs qui ressemblent à un contrôle/DS et renvoie les prochains.
-
-    Retourne un dict avec :
-      - prochain_DS_matiere      : matière du prochain DS (ou "")
-      - prochain_DS_date         : date dd/mm/yyyy
-      - prochain_DS_dans_jours   : nb jours entre aujourd'hui et le DS (int)
-      - prochains_DS_html        : HTML compact des `max_keep` prochains DS
-      - prochains_DS_brut        : liste structurée
-
-    Robustesse : si all_homework est vide ou si toutes les entrées échouent
-    au parsing, on retourne des valeurs neutres.
-    """
-    import html as _html_mod
-
-    empty = {
-        "prochain_DS_matiere": "",
-        "prochain_DS_date": "",
-        "prochain_DS_dans_jours": -1,
-        "prochains_DS_html": "",
-        "prochains_DS_brut": [],
-    }
-    if not all_homework:
-        return empty
-
-    today = datetime.date.today()
-    candidats = []
-
-    for hw in all_homework:
-        try:
-            description = (hw.description or "") if hasattr(hw, "description") else ""
-            subject_name = ""
-            try:
-                subject_name = getattr(hw.subject, "name", "") if hw.subject else ""
-            except Exception:
-                subject_name = ""
-
-            haystack = f"{subject_name} {description}"
-            if not _EVAL_PATTERN.search(haystack):
-                continue
-
-            hw_date = getattr(hw, "date", None)
-            if hw_date is None or hw_date < today:
-                continue
-
-            candidats.append(
-                {
-                    "matiere": subject_name or "—",
-                    "date": hw_date.strftime("%d/%m/%Y"),
-                    "date_iso": hw_date.isoformat(),
-                    "dans_jours": (hw_date - today).days,
-                    "extrait": _truncate(description, 120),
-                }
-            )
-        except Exception as e:
-            logging.debug("Detection DS : entrée ignorée (%s)", e)
-
-    if not candidats:
-        return empty
-
-    candidats.sort(key=lambda c: c["date_iso"])
-    prochain = candidats[0]
-
-    top = candidats[:max_keep]
-    html_parts = []
-    for c in top:
-        html_parts.append(
-            f'<div class="pj-ds-row">'
-            f'<span class="pj-ds-date">{_html_mod.escape(c["date"])}</span>'
-            f'<span class="pj-ds-matiere">{_html_mod.escape(c["matiere"])}</span>'
-            f'<span class="pj-ds-extrait">{_html_mod.escape(c["extrait"])}</span>'
-            f"</div>"
-        )
-
-    return {
-        "prochain_DS_matiere": prochain["matiere"],
-        "prochain_DS_date": prochain["date"],
-        "prochain_DS_dans_jours": prochain["dans_jours"],
-        "prochains_DS_html": "".join(html_parts),
-        "prochains_DS_brut": top,
-    }
-
-
-def evaluations(client):
-    try:
-        # Récupération des évaluations
-        try:
-            evaluations = client.current_period.evaluations
-        except Exception as e:
-            logging.error(f"Erreur lors de l'accès aux évaluations : {e}")
-            return {
-                "evaluations": [],
-                "error": f"Erreur d'accès aux évaluations : {str(e)}",
-            }
-        data = {
-            "evaluations": [],
-        }
-        if evaluations == []:
-            return data
-        for evaluation in evaluations:
-
-            def acquisition_to_dict(acq):
-                # Si c'est déjà un dict, on le retourne
-                if isinstance(acq, dict):
-                    return acq
-                # Sinon, on extrait les attributs principaux
-                return {
-                    "ordre": getattr(acq, "order", ""),
-                    "name": getattr(acq, "name", ""),
-                    "name_id": getattr(acq, "name_id", ""),
-                    "abbreviation": getattr(acq, "abbreviation", ""),
-                    "level": getattr(acq, "level", ""),
-                    "coefficient": getattr(acq, "coefficient", ""),
-                    "domain": getattr(acq, "domain", ""),
-                    "domain_id": getattr(acq, "domain_id", ""),
-                    "pillar": getattr(acq, "pillar", ""),
-                    "pillar_id": getattr(acq, "pillar_id", ""),
-                }
-
-            # Si c'est un dict, on convertit ses valeurs
-            if isinstance(evaluation.acquisitions, dict):
-                acquisitions = {
-                    k: acquisition_to_dict(v)
-                    for k, v in evaluation.acquisitions.items()
-                }
-            # Si c'est une liste
-            elif isinstance(evaluation.acquisitions, list):
-                acquisitions = [acquisition_to_dict(a) for a in evaluation.acquisitions]
-            else:
-                acquisitions = evaluation.acquisitions
-
-            try:
-                sujet_name = getattr(evaluation.subject, "name", "Inconnu")
-            except Exception:
-                sujet_name = "Inconnu"
-            data["evaluations"].append(
-                {
-                    "id": evaluation.id,
-                    "nom": evaluation.name,
-                    "domaine": evaluation.domain,
-                    "professeur": evaluation.teacher,
-                    "Sujet": sujet_name,
-                    "date": evaluation.date.strftime("%d/%m/%Y"),
-                    "acquisitions": acquisitions,
-                    "description": evaluation.description,
-                    "Paliers": evaluation.paliers,
-                    "coeff": evaluation.coefficient,
-                }
-            )
-        return data["evaluations"]
-    except Exception as e:
-        line_number = e.__traceback__.tb_lineno
-        logging.error(
-            "Une erreur est retournée sur le traitement des évaluations-lig: %s; %s",
-            line_number,
-            e,
-        )
-        time.sleep(5)
-
-
-def compute_moyenne_generale(note_list):
-    """Moyenne générale pondérée sur 20, calculée à partir de la liste de notes.
-
-    Reprend la logique du widget : chaque note est ramenée sur 20 puis pondérée
-    par son coefficient. Sont exclues les notes non numériques, à dénominateur
-    nul ou négatif, et de coefficient nul ou négatif (bonus / optionnel).
-
-    Args:
-        note_list (list[dict]): notes sérialisées (clés note, sur, coeff).
-    Returns:
-        float | None: moyenne arrondie à 2 décimales, ou None si aucune note exploitable.
-    """
-    tot = 0.0
-    coefs = 0.0
-    for n in note_list or []:
-        try:
-            note_f = float(str(n.get("note", "")).replace(",", "."))
-        except (ValueError, AttributeError):
-            continue
-        sur_str = str(n.get("sur", "20")).replace(",", ".") or "20"
-        try:
-            sur_f = float(sur_str)
-        except ValueError:
-            sur_f = 20.0
-        try:
-            coeff_f = float(str(n.get("coeff", "1")).replace(",", "."))
-        except ValueError:
-            coeff_f = 1.0
-        if sur_f <= 0 or coeff_f <= 0:
-            continue
-        tot += (note_f / sur_f) * 20.0 * coeff_f
-        coefs += coeff_f
-    if coefs <= 0:
-        return None
-    return round(tot / coefs, 2)
-
-
-def detect_subject_trends(note_list, min_notes=4, drop_threshold=2.0):
-    """Détecte les matières en baisse à partir des notes (ramenées sur 20).
-
-    Pour chaque matière comptant au moins `min_notes` notes numériques, compare
-    la moyenne de la moitié la plus récente à celle de la moitié la plus ancienne.
-    Une chute supérieure ou égale à `drop_threshold` points (sur 20) signale une
-    matière en baisse.
-
-    `note_list` est attendue triée du plus récent au plus ancien (cf. notes()).
-
-    Returns:
-        dict avec :
-          - matiere_en_baisse        : noms séparés par " · " (ou "")
-          - matiere_en_baisse_detail : liste [{matiere, ancienne_moyenne, recente_moyenne, delta}]
-    """
-    empty = {"matiere_en_baisse": "", "matiere_en_baisse_detail": []}
-    if not note_list:
-        return empty
-
-    by_subject = {}
-    for n in note_list:
-        try:
-            note_f = float(str(n.get("note", "")).replace(",", "."))
-            sur_f = float(str(n.get("sur", "20")).replace(",", ".") or "20")
-        except (ValueError, AttributeError):
-            continue
-        if sur_f <= 0:
-            continue
-        subj = n.get("cours", "Inconnu") or "Inconnu"
-        by_subject.setdefault(subj, []).append((note_f / sur_f) * 20.0)
-
-    detail = []
-    for subj, notes20 in by_subject.items():
-        if len(notes20) < min_notes:
-            continue
-        # notes20 va du plus récent au plus ancien → remettre en ordre chronologique
-        chrono = list(reversed(notes20))
-        half = len(chrono) // 2
-        anciennes = chrono[:half]
-        recentes = chrono[len(chrono) - half:]
-        if not anciennes or not recentes:
-            continue
-        moy_anc = sum(anciennes) / len(anciennes)
-        moy_rec = sum(recentes) / len(recentes)
-        if (moy_anc - moy_rec) >= drop_threshold:
-            detail.append(
-                {
-                    "matiere": subj,
-                    "ancienne_moyenne": round(moy_anc, 2),
-                    "recente_moyenne": round(moy_rec, 2),
-                    "delta": round(moy_rec - moy_anc, 2),
-                }
-            )
-
-    detail.sort(key=lambda d: d["delta"])  # plus forte baisse en premier
-    return {
-        "matiere_en_baisse": " · ".join(d["matiere"] for d in detail),
-        "matiere_en_baisse_detail": detail,
-    }
-
-
 # ── Détection des nouveautés (P3, v1.1.0) ───────────────────────────────────
 # À chaque sync, on compare les items courants (notes, devoirs, punitions,
 # absences) à un index « déjà vu » persisté par équipement. Les nouveautés
 # alimentent des commandes Jeedom qui déclenchent les scénarios utilisateur.
 
-def _item_signature(item, *fields):
-    """Signature stable d'un item à partir de champs sélectionnés."""
-    return "|".join(str(item.get(f, "")) for f in fields)
 
+def _id_equipement(eq_id):
+    """Rend l'identifiant d'équipement assaini, prêt à entrer dans un chemin.
 
-def _sig_of(item, kind):
-    """Identifiant stable d'un item selon son type (id Pronote si disponible)."""
-    sid = item.get("id")
-    has_id = sid not in (None, "")
-    if kind == "notes":
-        return str(sid) if has_id else "n:" + _item_signature(item, "cours", "date", "note", "sur", "commentaire")
-    if kind == "devoirs":
-        # Les devoirs n'ont pas d'id Pronote stable exposé → signature de contenu.
-        return "d:" + _item_signature(item, "date", "title", "description")
-    if kind == "punitions":
-        return "p:" + (str(sid) if has_id else _item_signature(item, "date", "raison", "type"))
-    if kind == "absences":
-        return "a:" + (str(sid) if has_id else _item_signature(item, "date_debut", "date_fin"))
-    return _item_signature(item, "id")
+    L'identifiant arrive du socket : il ne doit jamais servir tel quel à
+    composer un chemin de fichier (SECURITY-AUDIT.md, finding L3). Jeedom
+    n'émet que des entiers ; tout le reste est refusé plutôt que nettoyé, pour
+    ne pas transformer discrètement « ../7 » en « 7 ».
 
+    Args:
+        eq_id: identifiant reçu, de n'importe quel type.
 
-def format_new_note_label(note):
-    """Libellé lisible d'une nouvelle note. Ex : 'Maths : 16/20 — DS trigonométrie'."""
-    cours = str(note.get("cours", "")).strip() or "?"
-    note_sur = str(note.get("note_sur", "")).replace(" ", " ").strip()
-    if not note_sur:
-        n = str(note.get("note", "")).strip()
-        s = str(note.get("sur", "")).strip()
-        note_sur = f"{n}/{s}" if n and s else n
-    comm = str(note.get("commentaire", "")).strip()
-    label = f"{cours} : {note_sur}" if note_sur else cours
-    if comm:
-        label += f" — {comm}"
-    return label
+    Returns:
+        str: l'identifiant sous sa forme canonique (``"12"``).
 
-
-def format_new_devoir_label(dv):
-    """Libellé lisible d'un nouveau devoir. Ex : 'Maths (12/03) : exercices p.42'."""
-    matiere = str(dv.get("title", "")).strip() or "?"
-    date = str(dv.get("date", "")).strip()
-    desc = str(dv.get("description", "")).strip()
-    head = f"{matiere} ({date})" if date else matiere
-    return f"{head} : {desc}" if desc else head
-
-
-def compute_deltas(seen_index, notes_list, devoirs_list, punitions_list, absences_list):
-    """Compare les items courants à l'index « déjà vu » précédent.
-
-    Retourne (deltas, new_index). Au PREMIER passage (index vide/absent), aucun
-    delta n'est émis : on n'enregistre que la baseline pour éviter une avalanche
-    de notifications au branchement initial (même logique que le centre d'alertes).
-
-    deltas contient les compteurs de nouveautés et les libellés de la dernière
-    nouvelle note / du dernier nouveau devoir (vides si rien de neuf).
+    Raises:
+        ValueError: l'identifiant n'est pas un entier.
     """
-    kinds = (
-        ("notes", notes_list, "nouvelles_notes"),
-        ("devoirs", devoirs_list, "nouveaux_devoirs"),
-        ("punitions", punitions_list, "nouvelles_punitions"),
-        ("absences", absences_list, "nouvelles_absences"),
-    )
-    new_index = {kind: [_sig_of(it, kind) for it in (lst or [])] for kind, lst, _ in kinds}
+    try:
+        return str(int(str(eq_id).strip()))
+    except (TypeError, ValueError):
+        raise ValueError(f"Identifiant d'équipement invalide : {eq_id!r}")
 
-    deltas = {
-        "nouvelles_notes": 0,
-        "nouveaux_devoirs": 0,
-        "nouvelles_punitions": 0,
-        "nouvelles_absences": 0,
-        "derniere_nouvelle_note": "",
-        "dernier_nouveau_devoir": "",
-    }
-    if not seen_index:
-        return deltas, new_index  # premier passage : baseline seulement
 
-    for kind, lst, count_key in kinds:
-        seen = set(seen_index.get(kind, []))
-        new_sigs = [s for s in new_index[kind] if s not in seen]
-        deltas[count_key] = len(new_sigs)
-
-    new_notes = {s for s in new_index["notes"] if s not in set(seen_index.get("notes", []))}
-    if new_notes:
-        for n in notes_list or []:
-            if _sig_of(n, "notes") in new_notes:
-                deltas["derniere_nouvelle_note"] = format_new_note_label(n)
-                break
-
-    new_dev = {s for s in new_index["devoirs"] if s not in set(seen_index.get("devoirs", []))}
-    if new_dev:
-        for d in devoirs_list or []:
-            if _sig_of(d, "devoirs") in new_dev:
-                deltas["dernier_nouveau_devoir"] = format_new_devoir_label(d)
-                break
-
-    return deltas, new_index
+def _dossier_equipement(data_dir, eq_id):
+    """Dossier de données d'un équipement, identifiant assaini (cf. _id_equipement)."""
+    return os.path.join(str(data_dir), _id_equipement(eq_id))
 
 
 def _load_seen_index(data_dir, eq_id):
     """Charge l'index « déjà vu » d'un équipement (dict, {} si absent/illisible)."""
-    path = os.path.join(str(data_dir), str(eq_id), "seen_index.json")
+    path = os.path.join(_dossier_equipement(data_dir, eq_id), "seen_index.json")
     try:
         with open(path, "r", encoding="utf-8") as f:
             d = json.load(f)
@@ -1364,7 +869,7 @@ def _load_seen_index(data_dir, eq_id):
 
 def _save_seen_index(data_dir, eq_id, index):
     """Persiste l'index « déjà vu » d'un équipement."""
-    folder = os.path.join(str(data_dir), str(eq_id))
+    folder = _dossier_equipement(data_dir, eq_id)
     try:
         os.makedirs(folder, exist_ok=True)
         with open(os.path.join(folder, "seen_index.json"), "w", encoding="utf-8") as f:
@@ -1373,975 +878,90 @@ def _save_seen_index(data_dir, eq_id, index):
         logging.error("Impossible d'écrire seen_index.json (eq %s) : %s", eq_id, e)
 
 
-# Absences, retards et punitions passent tous par l'onglet « Présence » (19).
-# Certains comptes le voient déclaré accessible par Pronote — il figure bien dans
-# authorized_onglets — mais la requête est refusée (« Accès refusé »). pronotepy
-# répond à ce refus par une ré-authentification complète avant de rejouer, qui
-# échoue à son tour : trois collectes, trois authentifications, et aucune donnée.
-#
-# On retient donc le refus le temps du cycle en cours : la première collecte
-# essaie, les deux suivantes s'abstiennent. La mémoire est remise à zéro à chaque
-# cycle, si bien qu'un droit accordé entre-temps est pris en compte immédiatement.
-_presence_refusee = set()
-
-
-def _refus_de_presence(exception):
-    """Pronote refuse-t-il l'accès à l'onglet Présence ?
-
-    Le refus initial est « Accès refusé » ; après la ré-authentification que
-    pronotepy déclenche, le rejeu échoue sur « La page a expiré ». Les deux
-    signatures traduisent la même impasse.
-    """
-    message = str(exception).lower()
-    return "accès refusé" in message or "acces refuse" in message or (
-        "page a expiré" in message
-    )
-
-
-def _presence_deja_refusee(eq_id):
-    return str(eq_id) in _presence_refusee
-
-
-def _noter_refus_presence(eq_id, quoi, exception):
-    _presence_refusee.add(str(eq_id))
-    logging.warning(
-        "Onglet Présence refusé par Pronote (%s) : %s. Les autres collectes qui en "
-        "dépendent sont ignorées pour ce cycle — chacune coûterait une "
-        "ré-authentification pour rien.",
-        quoi,
-        exception,
-    )
-
-
-def _parametres_generaux(client):
-    """Bloc « General » des paramètres publiés par Pronote à la connexion.
-
-    Il est récupéré une fois pour toutes au login (``FonctionParametres``) :
-    le lire ne coûte aucune requête supplémentaire.
-    """
-    try:
-        options = getattr(client, "func_options", None) or {}
-        bloc = options.get("dataSec") or options.get("donneesSec") or {}
-        return (bloc.get("data") or {}).get("General") or {}
-    except Exception as e:
-        logging.debug("Paramètres généraux illisibles : %s", e)
-        return {}
-
-
-def _vacances(client):
-    """Vacances scolaires et jours fériés publiés par Pronote.
-
-    Ils figurent dans ``listeJoursFeries`` des paramètres généraux, récupérés à
-    la connexion : aucune requête supplémentaire. Malgré son nom, cette liste
-    mélange les jours fériés (« Armistice 1918 ») et les périodes de vacances
-    (« Vacances de la Toussaint »). Une entrée porte ``L`` (libellé), ``N``
-    (identifiant), ``dateDebut`` et ``dateFin`` — relevé sur PRONOTE 2026.2.5 ;
-    ``date`` est accepté en second recours, les versions antérieures ayant pu
-    nommer ce champ autrement.
-
-    Retourne la liste triée par date, chaque élément valant
-    ``{"nom", "debut", "fin"}`` au format jj/mm/aaaa.
-    """
-    general = _parametres_generaux(client)
-    brut = general.get("listeJoursFeries")
-    if isinstance(brut, dict):
-        brut = brut.get("V")
-    if not isinstance(brut, list) or not brut:
-        return []
-
-    if isinstance(brut[0], dict):
-        logging.debug("Vacances : clés d'une entrée = %s", sorted(brut[0].keys()))
-
-    def _date(entree, *cles):
-        for cle in cles:
-            valeur = entree.get(cle)
-            if isinstance(valeur, dict):
-                valeur = valeur.get("V")
-            if valeur:
-                try:
-                    return pronotepy.dataClasses.Util.datetime_parse(valeur)
-                except Exception:
-                    continue
-        return None
-
-    vacances = []
-    for entree in brut:
-        if not isinstance(entree, dict):
-            continue
-        fin = _date(entree, "dateFin", "date")
-        debut = _date(entree, "dateDebut", "date") or fin
-        if not fin:
-            continue
-        vacances.append(
-            {
-                "nom": entree.get("L", "") or "",
-                "debut": debut.strftime("%d/%m/%Y") if debut else "",
-                "fin": fin.strftime("%d/%m/%Y"),
-                "_fin": fin,
-            }
-        )
-    vacances.sort(key=lambda v: v["_fin"])
-    for v in vacances:
-        del v["_fin"]
-    return vacances
-
-
-def _bornes_annee_scolaire(client):
-    """Premier et dernier jour de l'année scolaire, tels que Pronote les publie.
-
-    Journalise au passage ce que le serveur expose sur les jours fériés et les
-    vacances : pronotepy n'en donne aucune représentation, et leur présence
-    varie d'un établissement à l'autre.
-    """
-    general = _parametres_generaux(client)
-    if not general:
-        return None, None
-
-    def _lire(cle):
-        valeur = general.get(cle)
-        if isinstance(valeur, dict):
-            valeur = valeur.get("V")
-        if not valeur:
-            return None
-        try:
-            return pronotepy.dataClasses.Util.datetime_parse(valeur)
-        except Exception:
-            return None
-
-    interessants = sorted(
-        cle
-        for cle in general
-        if any(m in cle.lower() for m in ("ferie", "vacance", "conge", "fermeture"))
-    )
-    if interessants:
-        for cle in interessants:
-            valeur = general.get(cle)
-            if isinstance(valeur, dict):
-                valeur = valeur.get("V", valeur)
-            taille = len(valeur) if isinstance(valeur, (list, dict)) else valeur
-            logging.debug("Calendrier publié par Pronote : %s = %s entrée(s)", cle, taille)
-    else:
-        logging.debug(
-            "Pronote ne publie ni jours fériés ni vacances dans ses paramètres généraux."
-        )
-
-    return _lire("PremiereDate"), _lire("DerniereDate")
-
-
-def _periodes_couvrantes(periods):
-    """Sous-ensemble minimal de périodes couvrant la même plage de dates.
-
-    Pronote publie une douzaine de découpages qui se recouvrent — « Année
-    continue », « année », semestres, mi-semestres, trimestres, « DNB blanc »,
-    « Hors période »… Or les absences, retards et punitions s'interrogent par
-    plage de dates (requête ``PagePresence``) : les demander période par période
-    renvoie douze fois les mêmes enregistrements.
-
-    Le coût est loin d'être théorique. Sur les serveurs 2026, chaque
-    ``PagePresence`` échoue d'abord sur « La page a expiré », ce qui pousse
-    pronotepy à se ré-authentifier entièrement avant de rejouer la requête.
-    Mesuré sur un cycle réel : 12 périodes × 3 collectes = 36 requêtes, 72 appels
-    et 40 authentifications — chacune faisant tourner le jeton, jusqu'à la
-    suspension de l'adresse IP par Pronote.
-
-    On retient donc la période la plus large, puis uniquement celles qui
-    dépassent de la couverture déjà acquise. La plage interrogée reste
-    rigoureusement identique, mais une seule requête suffit dans le cas normal.
-    """
-    valides = []
-    for period in periods or []:
-        debut = getattr(period, "start", None)
-        fin = getattr(period, "end", None)
-        if debut and fin and fin >= debut:
-            valides.append((debut, fin, period))
-    if not valides:
-        # Aucune date exploitable : on ne sait pas raisonner, on rend tout.
-        return list(periods or [])
-
-    # Les périodes Pronote se suivent sans se chevaucher : un trimestre finit le
-    # 23 novembre et le suivant commence le 24. Sans tolérance, la fusion verrait
-    # un trou d'une journée entre deux périodes pourtant contiguës, et garderait
-    # inutilement toute période à cheval sur la jointure.
-    tolerance = datetime.timedelta(days=1)
-
-    def _couvert(debut, fin, intervalles):
-        return any(d <= debut and fin <= f for d, f in intervalles)
-
-    retenues = []
-    couverture = []
-    for debut, fin, period in sorted(valides, key=lambda v: v[1] - v[0], reverse=True):
-        if _couvert(debut, fin, couverture):
-            continue
-        retenues.append(period)
-        couverture = sorted(couverture + [(debut, fin)])
-        fusionnes = [couverture[0]]
-        for d, f in couverture[1:]:
-            dernier_d, dernier_f = fusionnes[-1]
-            if d <= dernier_f + tolerance:
-                fusionnes[-1] = (dernier_d, max(dernier_f, f))
-            else:
-                fusionnes.append((d, f))
-        couverture = fusionnes
-
-    if len(retenues) < len(valides):
-        logging.debug(
-            "Périodes : %d découpages retournés par Pronote, %d suffisent à couvrir "
-            "la même plage de dates.",
-            len(valides),
-            len(retenues),
-        )
-    return retenues
-
-
-def periodes(client):
-    """
-    Récupère la période Pronote en cours et ses dates de début / fin.
-
-    Pronote publie plusieurs découpages simultanés (trimestres, semestres,
-    « Année continue »…). `client.current_period` renvoie celui que Pronote
-    désigne lui-même par défaut pour l'onglet Notes : c'est la source la plus
-    fiable, et elle évite d'avoir à deviner. En cas d'échec (structure absente
-    sur certaines instances), on retombe sur la période qui contient la date du
-    jour, en retenant la plus courte — sans quoi un découpage englobant toute
-    l'année scolaire l'emporterait sur le trimestre réellement en cours.
-
-    Retourne les trois valeurs câblées aux commandes Jeedom
-    (periode_courante / periode_debut / periode_fin), plus la liste complète
-    des périodes de l'année à toutes fins utiles.
-    """
-    data = {
-        "periode_courante": "",
-        "periode_debut": "",
-        "periode_fin": "",
-        "annee_debut": "",
-        "annee_fin": "",
-        "periodes": [],
-    }
-
-    try:
-        all_periods = list(client.periods or [])
-    except Exception as e:
-        logging.error("Erreur lors de l'accès aux périodes : %s", e)
-        data["error"] = str(e)
-        return data
-
-    def _format_date(valeur):
-        """Formate une date Pronote comme le reste du plugin (jj/mm/aaaa)."""
-        if not valeur:
-            return ""
-        try:
-            return valeur.strftime("%d/%m/%Y")
-        except Exception:
-            return ""
-
-    courante = None
-    try:
-        courante = client.current_period
-    except Exception as e:
-        logging.debug(
-            "current_period indisponible (%s) : repli sur la date du jour.", e
-        )
-
-    if courante is None:
-        today = datetime.date.today()
-        candidates = []
-        for period in all_periods:
-            debut = getattr(period, "start", None)
-            fin = getattr(period, "end", None)
-            if not debut or not fin:
-                continue
-            try:
-                if debut.date() <= today <= fin.date():
-                    candidates.append((fin - debut, period))
-            except Exception:
-                continue
-        if candidates:
-            # La plus courte : « Trimestre 1 » plutôt que « Année continue ».
-            courante = min(candidates, key=lambda c: c[0])[1]
-
-    id_courante = getattr(courante, "id", None) if courante is not None else None
-    for period in all_periods:
-        data["periodes"].append(
-            {
-                "nom": getattr(period, "name", "") or "",
-                "debut": _format_date(getattr(period, "start", None)),
-                "fin": _format_date(getattr(period, "end", None)),
-                "en_cours": id_courante is not None
-                and getattr(period, "id", None) == id_courante,
-            }
-        )
-
-    # Bornes de l'année scolaire. Pronote les publie dans les paramètres
-    # généraux récupérés à la connexion (aucune requête supplémentaire) ; à
-    # défaut, la période la plus large fait référence — « Année continue »
-    # couvre par construction toute l'année.
-    debut_annee, fin_annee = _bornes_annee_scolaire(client)
-    if debut_annee is None or fin_annee is None:
-        plus_large = None
-        for period in all_periods:
-            debut = getattr(period, "start", None)
-            fin = getattr(period, "end", None)
-            if not debut or not fin or fin < debut:
-                continue
-            if plus_large is None or (fin - debut) > (plus_large[1] - plus_large[0]):
-                plus_large = (debut, fin)
-        if plus_large:
-            debut_annee, fin_annee = plus_large
-    data["annee_debut"] = _format_date(debut_annee)
-    data["annee_fin"] = _format_date(fin_annee)
-
-    # Vacances et jours fériés : la liste complète, plus la prochaine échéance
-    # à venir (celle dont la fin n'est pas encore passée).
-    data["vacances"] = _vacances(client)
-    aujourdhui = datetime.date.today().strftime("%Y%m%d")
-
-    def _tri(valeur):
-        jour, mois, annee = valeur.split("/")
-        return annee + mois + jour
-
-    for v in data["vacances"]:
-        if v["fin"] and _tri(v["fin"]) >= aujourdhui:
-            data["vacances_nom"] = v["nom"]
-            data["vacances_debut"] = v["debut"]
-            data["vacances_fin"] = v["fin"]
-            break
-    else:
-        data["vacances_nom"] = ""
-        data["vacances_debut"] = ""
-        data["vacances_fin"] = ""
-
-    if courante is not None:
-        data["periode_courante"] = getattr(courante, "name", "") or ""
-        data["periode_debut"] = _format_date(getattr(courante, "start", None))
-        data["periode_fin"] = _format_date(getattr(courante, "end", None))
-        logging.debug(
-            "Période en cours : %s (%s → %s)",
-            data["periode_courante"],
-            data["periode_debut"],
-            data["periode_fin"],
-        )
-    else:
-        logging.warning(
-            "Aucune période en cours identifiée parmi les %d périodes retournées "
-            "par Pronote.",
-            len(all_periods),
-        )
-
-    return data
-
-
-def notes(client):
-    """
-    Récupère toutes les notes de l'année scolaire (toutes périodes) et les formate en JSON.
-    """
-    try:
-        data = {"note": [], "derniere_note": [], "moyennes_periodes": []}
-
-        try:
-            all_periods = client.periods
-        except Exception as e:
-            logging.error(f"Erreur lors de l'accès aux périodes : {e}")
-            return {"note": [], "derniere_note": [], "error": str(e)}
-
-        all_grades = []
-        for period in all_periods:
-            try:
-                period_grades = period.grades
-                period_name = getattr(period, "name", "")
-                for grade in period_grades or []:
-                    all_grades.append((grade, period_name))
-            except Exception as e:
-                logging.warning(
-                    f"Impossible de lire les notes de la période {getattr(period, 'name', '?')} : {e}"
-                )
-
-            # Moyennes générales par période (élève + classe)
-            try:
-                period_name = getattr(period, "name", "?")
-                moy_eleve_raw = getattr(period, "overall_average", "") or ""
-                moy_classe_raw = getattr(period, "class_overall_average", "") or ""
-                logging.debug(
-                    "Moyenne brute Pronote — période=%s  élève=%r  classe=%r",
-                    period_name, moy_eleve_raw, moy_classe_raw,
-                )
-                moy_eleve = moy_eleve_raw
-                moy_classe = moy_classe_raw
-                # Pronote retourne "-1" comme sentinelle quand la moyenne n'est pas disponible
-                if str(moy_eleve).strip() == "-1":
-                    logging.debug("Moyenne élève ignorée (sentinelle -1) — période=%s", period_name)
-                    moy_eleve = ""
-                if str(moy_classe).strip() == "-1":
-                    logging.debug("Moyenne classe ignorée (sentinelle -1) — période=%s", period_name)
-                    moy_classe = ""
-                if moy_eleve or moy_classe:
-                    logging.debug(
-                        "Moyenne retenue — période=%s  élève=%s  classe=%s",
-                        period_name,
-                        str(moy_eleve).replace(",", "."),
-                        str(moy_classe).replace(",", "."),
-                    )
-                    data["moyennes_periodes"].append(
-                        {
-                            "periode": period_name,
-                            "moyenne_eleve": str(moy_eleve).replace(",", "."),
-                            "moyenne_classe": str(moy_classe).replace(",", "."),
-                        }
-                    )
-                else:
-                    logging.debug("Aucune moyenne disponible pour la période=%s", period_name)
-            except Exception:
-                pass
-
-        if all_grades:
-            # Tri toutes périodes confondues, du plus récent au plus ancien
-            all_grades = sorted(
-                all_grades,
-                key=lambda x: getattr(x[0], "date", datetime.date.min),
-                reverse=True,
-            )
-
-            for grade, period_name in all_grades:
-                cours_name = "Inconnu"
-                if hasattr(grade, "subject") and grade.subject:
-                    cours_name = getattr(grade.subject, "name", "Inconnu")
-
-                note_value = getattr(grade, "grade", "")
-                out_of_value = getattr(grade, "out_of", "")
-                note_sur = (
-                    f"{note_value}\u00a0/\u00a0{out_of_value}"
-                    if note_value and out_of_value
-                    else ""
-                )
-                grade_date = getattr(grade, "date", None) or datetime.date.today()
-
-                # Pronote renvoie parfois des objets {"V": valeur} au lieu de scalaires
-                coeff_raw = getattr(grade, "coefficient", "1")
-                if isinstance(coeff_raw, dict):
-                    coeff_raw = coeff_raw.get("V", "1")
-                comment_raw = getattr(grade, "comment", "")
-                if isinstance(comment_raw, dict):
-                    comment_raw = comment_raw.get("V", "")
-
-                data["note"].append(
-                    {
-                        "id": getattr(grade, "id", ""),
-                        "periode": period_name,
-                        "date": grade_date.strftime("%d/%m/%Y"),
-                        "date_courte": grade_date.strftime("%d/%m"),
-                        "cours": cours_name,
-                        "note": str(note_value).replace(",", "."),
-                        "sur": str(out_of_value).replace(",", "."),
-                        "note_sur": note_sur,
-                        "coeff": str(coeff_raw).replace(",", "."),
-                        "moyenne_classe": str(getattr(grade, "average", "")).replace(
-                            ",", "."
-                        ),
-                        "max": str(getattr(grade, "max", "")).replace(",", "."),
-                        "min": str(getattr(grade, "min", "")).replace(",", "."),
-                        "commentaire": str(comment_raw),
-                        "optionnel": getattr(grade, "is_optionnal", False),
-                        "bonus": getattr(grade, "is_bonus", False),
-                    }
-                )
-
-            if data["note"]:
-                data["derniere_note"].append(data["note"][0])
-
-            # ── Moyenne générale + détection des matières en baisse (F3, v1.1.0) ─
-            moy_gen = compute_moyenne_generale(data["note"])
-            data["moyenne_generale"] = "" if moy_gen is None else str(moy_gen)
-            data.update(detect_subject_trends(data["note"]))
-
-            # ── Calcul debug de la moyenne (même logique que le widget JS) ──────
-            if logging.getLogger().isEnabledFor(logging.DEBUG):
-                tot = 0.0
-                coefs = 0.0
-                skipped = 0
-                logging.debug("── Détail calcul moyenne générale (%d notes) ──", len(data["note"]))
-                for n in data["note"]:
-                    note_str = str(n.get("note", "")).replace(",", ".")
-                    sur_str  = str(n.get("sur",  "20")).replace(",", ".") or "20"
-                    coeff_str = str(n.get("coeff", "1")).replace(",", ".")
-                    try:
-                        note_f  = float(note_str)
-                        sur_f   = float(sur_str) if sur_str else 20.0
-                        coeff_f = float(coeff_str) if coeff_str else 1.0
-                    except ValueError:
-                        logging.debug(
-                            "  IGNORÉE  %-30s  %s — valeur non numérique (note=%r sur=%r coeff=%r)",
-                            n.get("cours", "?"), n.get("date", "?"),
-                            n.get("note"), n.get("sur"), n.get("coeff"),
-                        )
-                        skipped += 1
-                        continue
-                    if sur_f <= 0:
-                        logging.debug(
-                            "  IGNORÉE  %-30s  %s — dénominateur nul ou négatif (sur=%s)",
-                            n.get("cours", "?"), n.get("date", "?"), sur_str,
-                        )
-                        skipped += 1
-                        continue
-                    contribution = (note_f / sur_f) * 20.0 * coeff_f
-                    tot   += contribution
-                    coefs += coeff_f
-                    logging.debug(
-                        "  INCLUSE  %-30s  %s  note=%s/%s  coeff=%s  contrib=%.4f  (tot=%.4f coefs=%.2f)",
-                        n.get("cours", "?"), n.get("date", "?"),
-                        note_str, sur_str, coeff_str,
-                        contribution, tot, coefs,
-                    )
-                if coefs > 0:
-                    moy_calc = tot / coefs
-                    logging.debug(
-                        "── Résultat calcul : %.2f/20  (%d notes incluses, %d ignorées) ──",
-                        moy_calc, len(data["note"]) - skipped, skipped,
-                    )
-                else:
-                    logging.debug("── Résultat calcul : aucune note valide ──")
-        else:
-            logging.info("Aucune note trouvée pour l'année scolaire.")
-
-        return data
-    except Exception as e:
-        line_number = e.__traceback__.tb_lineno if e.__traceback__ else "unknown"
-        error_msg = (
-            f"Erreur lors de la récupération des notes : ligne {line_number} - {str(e)}"
-        )
-        logging.error(error_msg)
-        logging.debug(traceback.format_exc())
-        return {"note": [], "derniere_note": [], "error": error_msg}
-
-
-def process_homework(homework_list, data, key):
-    if not homework_list:
-        logging.info(f"Aucun devoir trouvé pour {key}.")
-        data[f"Nb_{key}"] = 0
-        data[f"Nb_{key}_F"] = 0
-        data[f"Nb_{key}_NF"] = 0
-        return 0, 0, 0
-
-    Devoir = 0
-    Devoirfait = 0
-    Devoirnonfait = 0
-
-    for homework in homework_list:
-        try:
-            title = (
-                getattr(homework.subject, "name", "Inconnu")
-                if homework.subject
-                else "Inconnu"
-            )
-        except Exception:
-            title = "Inconnu"
-
-        # Description : Util.html_parse est patché pour préserver les espaces inter-mots
-        description = homework.description or ""
-
-        # Pièces jointes et liens
-        fichiers = []
-        try:
-            for f in homework.files:
-                fichiers.append(
-                    {
-                        "nom": f.name,
-                        "url": f.url,
-                        "type": f.type,  # 0 = lien externe, 1 = fichier Pronote
-                    }
-                )
-        except Exception:
-            pass
-
-        data[key].append(
-            {
-                "index": homework_list.index(homework),
-                "date": homework.date.strftime("%d/%m"),
-                "title": title,
-                "description": description,
-                "color": homework.background_color,
-                "done": homework.done,
-                "fichiers": fichiers,
-            }
-        )
-        Devoir += 1
-        if homework.done == 1:
-            Devoirfait += 1
-        else:
-            Devoirnonfait += 1
-
-    data[f"Nb_{key}"] = Devoir
-    data[f"Nb_{key}_F"] = Devoirfait
-    data[f"Nb_{key}_NF"] = Devoirnonfait
-
-    return Devoir, Devoirfait, Devoirnonfait
-
-
-def devoirs(client):
-    try:
-        data = {"devoir": [], "devoir_Demain": []}
-
-        # Supposons que cette méthode récupère tous les devoirs pour une période donnée
-        all_homework = client.homework(
-            date_from=datetime.date.today(),
-            date_to=datetime.date.today() + datetime.timedelta(days=120),
-        )
-
-        if not all_homework:
-            logging.info("Aucun devoir trouvé pour la période spécifiée.")
-            for key in ["devoir", "devoir_Demain"]:
-                data[f"Nb_{key}"] = 0
-                data[f"Nb_{key}_F"] = 0
-                data[f"Nb_{key}_NF"] = 0
-                data[key] = []
-            # Fusionne agrégats DS vides pour cohérence des cmd Jeedom
-            data.update(detect_next_evaluations([]))
-            time.sleep(5)
-            return data
-
-        # Filtrer les devoirs pour aujourd'hui
-        today = datetime.date.today()
-        homework_today = [hw for hw in all_homework if hw.date == today]
-
-        # Filtrer les devoirs pour le prochain jour d'école
-        delta = 1
-        next_school_day = None
-        while delta < 120:
-            next_day = today + datetime.timedelta(days=delta)
-            homework_nextday = [hw for hw in all_homework if hw.date == next_day]
-            if homework_nextday:
-                next_school_day = homework_nextday
-                break
-            delta += 1
-        # Traiter les devoirs pour aujourd'hui
-        process_homework(homework_today, data, "devoir")
-        # Traiter les devoirs pour le prochain jour d'école
-        if next_school_day:
-            process_homework(next_school_day, data, "devoir_Demain")
-        else:
-            logging.info("Aucun devoir trouvé pour le prochain jour d'école.")
-
-        # ── Détection des évaluations / DS à venir ─────────────────────────
-        # Pattern heuristique sur l'ensemble des devoirs collectés.
-        try:
-            data.update(detect_next_evaluations(all_homework))
-        except Exception as e:
-            logging.error("Erreur detect_next_evaluations : %s", e)
-            data.update(detect_next_evaluations([]))
-
-        return data
-    except Exception as e:
-        line_number = e.__traceback__.tb_lineno
-        logging.error(
-            "Une erreur est retournée sur le traitement des devoirs-ligne: %s; %s",
-            line_number,
-            e,
-        )
-        time.sleep(5)
-        return data
-
-
-def notifications(client):
-    try:
-        data = {"Notification": [], "dernier_Notification": []}
-        # Récupération des notifications
-        notification_eleve = client.information_and_surveys()
-        if not notification_eleve == []:
-            notification_eleve = sorted(
-                notification_eleve,
-                key=lambda information_and_survey: information_and_survey.start_date,
-                reverse=True,
-            )
-            # Récupération des notifications
-            for notif in notification_eleve:
-                data["Notification"].append(
-                    {
-                        "sujet": (notif.title),
-                        "auteur": (notif.author),
-                        "creation": (notif.creation_date).strftime("%d/%m"),
-                        "message": _information_content(notif),
-                        "categorie": (notif.category),
-                        "lu": (notif.read),
-                    }
-                )
-                # récupération du dernier message
-            if data["Notification"]:
-                data["dernier_Notification"] = (
-                    [data["Notification"][0]] if data["Notification"] else []
-                )
-            else:
-                time.sleep(5)
-        return data
-    except Exception as e:
-        logging.error(
-            "Un erreur est retourné sur le traitement des notifications: %s", e
-        )
-
-
-def retards(client):
-    try:
-        data = {"retard": [], "dernier_retard": [], "nb_retard": 0}
-        try:
-            all_periods = client.periods
-        except Exception as e:
-            logging.error(f"Erreur lors de l'accès aux périodes (retards) : {e}")
-            return {"retard": [], "dernier_retard": [], "nb_retard": 0, "error": str(e)}
-
-        eq_id = _equipement_en_cours()
-        if _presence_deja_refusee(eq_id):
-            logging.debug(
-                "Collecte des retards ignorée : l'onglet Présence a déjà été refusé "
-                "sur ce cycle."
-            )
-            return data
-
-        all_retards_map = {}
-        for period in _periodes_couvrantes(all_periods):
-            try:
-                for d in period.delays or []:
-                    all_retards_map[d.id] = d
-            except Exception as e:
-                if _refus_de_presence(e):
-                    _noter_refus_presence(eq_id, "retards", e)
-                    break
-                logging.warning(
-                    f"Impossible de lire les retards de la période {getattr(period, 'name', '?')} : {e}"
-                )
-
-        all_retards = list(all_retards_map.values())
-        if all_retards:
-            all_retards = sorted(
-                all_retards, key=lambda delay: delay.date, reverse=True
-            )
-            for retard in all_retards:
-                data["retard"].append(
-                    {
-                        "id": retard.id,
-                        "date": retard.date.strftime("%d/%m/%y %H:%M"),
-                        "justifie": retard.justified,
-                        "nb_minutes": retard.minutes,
-                        "justification": retard.justification or "",
-                        "raison": ", ".join(retard.reasons) if retard.reasons else "",
-                    }
-                )
-            data["nb_retard"] = len(data["retard"])
-            data["dernier_retard"] = [data["retard"][0]]
-        return data
-    except Exception as e:
-        line_number = e.__traceback__.tb_lineno
-        logging.error(
-            "Un erreur est retourné sur le traitement des retards: %s; %s",
-            line_number,
-            e,
-        )
-
-
-def absences(client):
-    try:
-        data = {"absence": [], "nb_absences": 0, "derniere_absence": []}
-        try:
-            all_periods = client.periods
-        except Exception as e:
-            logging.error(f"Erreur lors de l'accès aux périodes (absences) : {e}")
-            return {
-                "absence": [],
-                "nb_absences": 0,
-                "derniere_absence": [],
-                "error": str(e),
-            }
-
-        eq_id = _equipement_en_cours()
-        if _presence_deja_refusee(eq_id):
-            logging.debug(
-                "Collecte des absences ignorée : l'onglet Présence a déjà été refusé "
-                "sur ce cycle."
-            )
-            return data
-
-        all_absences_map = {}
-        for period in _periodes_couvrantes(all_periods):
-            try:
-                for a in period.absences or []:
-                    all_absences_map[a.id] = a
-            except Exception as e:
-                if _refus_de_presence(e):
-                    _noter_refus_presence(eq_id, "absences", e)
-                    break
-                logging.warning(
-                    f"Impossible de lire les absences de la période {getattr(period, 'name', '?')} : {e}"
-                )
-
-        all_absences = list(all_absences_map.values())
-        if all_absences:
-            all_absences = sorted(all_absences, key=lambda a: a.from_date, reverse=True)
-            for absence in all_absences:
-                data["absence"].append(
-                    {
-                        "id": absence.id,
-                        "date_debut": absence.from_date.strftime("%d/%m/%y %H:%M"),
-                        "date_fin": absence.to_date.strftime("%d/%m/%y %H:%M"),
-                        "justifie": absence.justified,
-                        "nb_heures": absence.hours or "",
-                        "nb_jours": absence.days or 0,
-                        "raison": ", ".join(absence.reasons) if absence.reasons else "",
-                    }
-                )
-            data["nb_absences"] = len(data["absence"])
-            data["derniere_absence"] = [data["absence"][0]]
-        return data
-    except Exception as e:
-        line_number = e.__traceback__.tb_lineno
-        logging.error(
-            "Un erreur est retourné sur le traitement des absences: %s; %s",
-            line_number,
-            e,
-        )
-        time.sleep(5)
-        return data
-
-
-def punitions(client):
-    try:
-        data = {"punition": [], "derniere_punition": [], "Nb_Punitions": 0}
-        try:
-            all_periods = client.periods
-        except Exception as e:
-            logging.error(f"Erreur lors de l'accès aux périodes (punitions) : {e}")
-            return {
-                "punition": [],
-                "derniere_punition": [],
-                "Nb_Punitions": 0,
-                "error": str(e),
-            }
-
-        eq_id = _equipement_en_cours()
-        if _presence_deja_refusee(eq_id):
-            logging.debug(
-                "Collecte des punitions ignorée : l'onglet Présence a déjà été refusé "
-                "sur ce cycle."
-            )
-            return data
-
-        all_punitions_map = {}
-        for period in _periodes_couvrantes(all_periods):
-            try:
-                for p in period.punishments or []:
-                    all_punitions_map[p.id] = p
-            except Exception as e:
-                if _refus_de_presence(e):
-                    _noter_refus_presence(eq_id, "punitions", e)
-                    break
-                logging.warning(
-                    f"Impossible de lire les punitions de la période {getattr(period, 'name', '?')} : {e}"
-                )
-
-        import datetime as _dt
-
-        def _punition_sort_key(p):
-            g = p.given
-            if isinstance(g, _dt.datetime):
-                return g.date()
-            return g if isinstance(g, _dt.date) else _dt.date.min
-
-        punitions = (
-            sorted(all_punitions_map.values(), key=_punition_sort_key, reverse=True)
-            if all_punitions_map
-            else []
-        )
-        if punitions:
-
-            def format_punition(p):
-                # Créneaux planifiés (ex : retenues programmées)
-                schedule = []
-                for s in p.schedule or []:
-                    try:
-                        start_str = (
-                            s.start.strftime("%d/%m %H:%M")
-                            if hasattr(s.start, "strftime")
-                            else str(s.start)
-                        )
-                        duree_min = (
-                            int(s.duration.total_seconds() // 60)
-                            if s.duration
-                            else None
-                        )
-                        schedule.append({"start": start_str, "duree": duree_min})
-                    except Exception:
-                        pass
-                return {
-                    "id": p.id,
-                    "type": p.nature,
-                    "raison": ", ".join(p.reasons) if p.reasons else "",
-                    "donneur": p.giver,
-                    "date": (
-                        p.given.strftime("%d/%m/%Y")
-                        if hasattr(p.given, "strftime")
-                        else str(p.given)
-                    ),
-                    "date_court": (
-                        p.given.strftime("%d/%m")
-                        if hasattr(p.given, "strftime")
-                        else str(p.given)
-                    ),
-                    "circonstances": p.circumstances or "",
-                    "exclusion": p.exclusion,
-                    "pendant_cours": p.during_lesson,
-                    "travail": p.homework or "",
-                    "duree": int(p.duration.total_seconds() // 60) if p.duration else 0,
-                    "schedule": schedule,
-                }
-
-            nbpunition = 0
-            for punition in punitions:
-                data["punition"].append(format_punition(punition))
-                nbpunition += 1
-            data["Nb_Punitions"] = nbpunition
-            # Dernière punition (liste déjà triée par date desc)
-            data["derniere_punition"] = (
-                [data["punition"][0]] if data["punition"] else []
-            )
-        else:
-            time.sleep(5)
-        return data
-    except Exception as e:
-        logging.error("Un erreur est retourné sur le traitement des Punitions: %s", e)
-        time.sleep(5)
-        return data
-
-
-def ical(client):
-    """
-    Récupère l'URL du calendrier iCal de l'utilisateur.
+# Marqueur PRONOTE d'un renvoi vers la charge d'un fichier joint à la réponse :
+# le champ ne porte pas la donnée mais son indice dans « dataNonSec.fichiers ».
+_RENVOI_FICHIER_JOINT = 25
+
+
+def photo_jointe(client, raw):
+    """Extrait la photo de profil de la réponse ParametresUtilisateur.
+
+    C'est ainsi que procèdent les deux clients officiels de PRONOTE 2026,
+    espace classique comme espace mobile : la photo de l'utilisateur n'est pas
+    téléchargée depuis FichiersExternes — cet endpoint ne sert que la photo des
+    AUTRES individus, professeurs et camarades — elle accompagne la réponse.
+
+    Le champ « photoBase64 » de la ressource ne contient pas la charge mais un
+    renvoi ``{"_T": 25, "V": <indice>}`` vers le tableau ``dataNonSec.fichiers``
+    de cette même réponse. Un compte parent reçoit un tableau à plusieurs
+    entrées, une par enfant, chacun désigné par son propre indice.
+
+    pronotepy ne lit que la moitié « dataSec » de l'enveloppe et laisse tomber
+    « dataNonSec » : le renvoi arrive donc tel quel jusqu'ici. Le prendre pour
+    une chaîne le fait passer pour vide, d'où le diagnostic « le serveur ne
+    sert pas la photo sur les sessions mobiles », longtemps retenu à tort.
 
     Args:
-        client: L'objet client pronotepy connecté.
+        client: client pronotepy connecté
+        raw: ``raw_resource`` de l'élève ou de l'enfant sélectionné
 
     Returns:
-        str: L'URL du calendrier iCal, ou une chaîne vide si non trouvée ou en cas d'erreur.
+        bytes or None: la charge de l'image, ou None si absente ou illisible.
     """
-    try:
-        # pronotepy expose l'URL iCal comme un attribut de l'objet client
-        ical_url = getattr(client, "ical_url", None)
-        if ical_url:
-            logging.info("URL iCal récupérée avec succès.")
-            return ical_url
-        else:
-            logging.warning("Aucune URL iCal n'a été trouvée pour ce compte.")
-            return ""
-    except Exception as e:
-        line_number = e.__traceback__.tb_lineno if e.__traceback__ else "unknown"
-        logging.error(
-            "Une erreur est survenue lors de la récupération de l'URL iCal: ligne %s - %s",
-            line_number,
-            e,
+    champ = (raw or {}).get("photoBase64")
+
+    if isinstance(champ, str):
+        # Un serveur qui inscrirait la charge directement dans le champ.
+        charge = champ
+    elif isinstance(champ, dict) and champ.get("_T") == _RENVOI_FICHIER_JOINT:
+        fichiers = (
+            (getattr(client, "parametres_utilisateur", None) or {})
+            .get("dataNonSec", {})
+            .get("fichiers")
+            or []
         )
-        return ""
+        indice = champ.get("V")
+        if not isinstance(indice, int) or not 0 <= indice < len(fichiers):
+            logging.info(
+                "Renvoi photo inexploitable : indice %r pour %d fichier(s) joint(s)",
+                indice,
+                len(fichiers),
+            )
+            return None
+        charge = fichiers[indice]
+    else:
+        return None
+
+    if not isinstance(charge, str) or len(charge) < 100:
+        return None
+
+    try:
+        # La charge est découpée en lignes : les blancs ne font pas partie du
+        # base64.
+        image = base64.b64decode("".join(charge.split()))
+    except Exception as e:
+        logging.info("Charge photo indécodable : %s", e)
+        return None
+
+    # N'écrire que ce qu'un navigateur saura afficher, plutôt que de propager
+    # une charge inattendue jusqu'au widget.
+    if not (image.startswith(b"\xff\xd8\xff") or image.startswith(b"\x89PNG")):
+        logging.info(
+            "Charge photo d'un format inattendu (%s), ignorée", image[:4].hex()
+        )
+        return None
+
+    return image
 
 
 def download_photo(client, eqLogicId, tokenconnected, message):
     """
-    Télécharge la photo de profil de l'élève ou de l'enfant sélectionné.
-    Pour les comptes parent (Pronote 2024+) : la photo est extraite en base64
-    depuis la réponse de l'API Pronote (PageEmploiDuTemps), car FichiersExternes
-    retourne systématiquement 404 avec les sessions mobiles/token.
+    Récupère la photo de profil de l'élève ou de l'enfant sélectionné.
+
+    La photo accompagne la réponse ParametresUtilisateur (voir
+    :func:`photo_jointe`) ; c'est le chemin normal. Les stratégies
+    FichiersExternes qui suivent ne sont qu'un repli pour les serveurs qui ne
+    joindraient pas la charge.
 
     Args:
         client: Objet client PronotePy
@@ -2353,11 +973,12 @@ def download_photo(client, eqLogicId, tokenconnected, message):
         str or None: Chemin relatif de la photo, ou None si échec
     """
     try:
-        is_parent = (tokenconnected == "true") and (
-            "parent.html" in message["TokenUrl"]
-        )
+        # Comme pour l'identité : c'est l'enfant sélectionné qui fait le compte
+        # parent, pas le mode de connexion. Un compte de démonstration parent
+        # n'a pas de jeton et « TokenUrl » peut manquer.
+        is_parent = bool(getattr(client, "_selected_child", None))
 
-        data_dir = os.path.join(_data_dir, str(eqLogicId)) + "/"
+        data_dir = _dossier_equipement(_data_dir, eqLogicId) + "/"
         verifdossier(data_dir)
         final_path = f"{data_dir}profile_picture.jpg"
         temp_path = f"{data_dir}profile_picture_temp.jpg"
@@ -2373,23 +994,39 @@ def download_photo(client, eqLogicId, tokenconnected, message):
                 logging.debug("Pas de photo pour cet enfant (avecPhoto=False)")
                 return None
 
-            photo = client._selected_child.profile_picture
-            if not photo:
-                logging.debug("Aucune photo trouvée pour l'enfant")
-                return None
-
             downloaded = False
-            logging.info("Téléchargement photo parent — URL : %s", photo.url)
+
+            # ── Stratégie 0 : charge jointe à ParametresUtilisateur ───────────
+            image = photo_jointe(client, raw)
+            if image:
+                with open(temp_path, "wb") as f:
+                    f.write(image)
+                logging.info(
+                    "Photo parent obtenue — stratégie 0 (charge jointe, %d octets)",
+                    len(image),
+                )
+                downloaded = True
+
+            photo = None
+            if not downloaded:
+                photo = client._selected_child.profile_picture
+                if not photo:
+                    logging.debug("Aucune photo trouvée pour l'enfant")
+                    return None
+                logging.info("Téléchargement photo parent — URL : %s", photo.url)
 
             # ── Stratégie 1 : méthode native pronotepy ────────────────────────
-            try:
-                photo.save(temp_path)
-                logging.info("Photo téléchargée — stratégie 1 (FichiersExternes natif)")
-                downloaded = True
-            except FileNotFoundError:
-                logging.info("Stratégie 1 échouée (404) — essai stratégie 2")
-            except Exception as e:
-                logging.info("Stratégie 1 échouée (%s) — essai stratégie 2", e)
+            if not downloaded:
+                try:
+                    photo.save(temp_path)
+                    logging.info(
+                        "Photo téléchargée — stratégie 1 (FichiersExternes natif)"
+                    )
+                    downloaded = True
+                except FileNotFoundError:
+                    logging.info("Stratégie 1 échouée (404) — essai stratégie 2")
+                except Exception as e:
+                    logging.info("Stratégie 1 échouée (%s) — essai stratégie 2", e)
 
             # ── Stratégie 2 : session + headers Referer/Origin ────────────────
             if not downloaded:
@@ -2473,30 +1110,39 @@ def download_photo(client, eqLogicId, tokenconnected, message):
                     os.remove(temp_path)
                 return None
 
-        # ── Compte élève : méthode standard FichiersExternes ─────────────────
-        photo = None
-        if client.info.profile_picture:
-            photo = client.info.profile_picture
-            logging.debug("Photo trouvée pour l'élève")
-
-        if not photo:
-            logging.debug("Aucune photo trouvée dans Pronote")
-            return None
-
+        # ── Compte élève ─────────────────────────────────────────────────────
         downloaded = False
-        logging.info("Téléchargement photo — URL : %s", photo.url)
+
+        # ── Stratégie 0 : charge jointe à ParametresUtilisateur ──────────────
+        image = photo_jointe(client, client.info.raw_resource)
+        if image:
+            with open(temp_path, "wb") as f:
+                f.write(image)
+            logging.info(
+                "Photo obtenue — stratégie 0 (charge jointe, %d octets)", len(image)
+            )
+            downloaded = True
+
+        photo = None
+        if not downloaded:
+            photo = client.info.profile_picture
+            if not photo:
+                logging.debug("Aucune photo trouvée dans Pronote")
+                return None
+            logging.info("Téléchargement photo — URL : %s", photo.url)
 
         # ── Stratégie 1 : méthode native pronotepy (photo.save) ──────────────
-        try:
-            photo.save(temp_path)
-            logging.info("Photo téléchargée — stratégie 1 (FichiersExternes natif)")
-            downloaded = True
-        except FileNotFoundError:
-            logging.info(
-                "Stratégie 1 échouée (404 FichiersExternes) — essai stratégie 2"
-            )
-        except Exception as e:
-            logging.info("Stratégie 1 échouée (%s) — essai stratégie 2", e)
+        if not downloaded:
+            try:
+                photo.save(temp_path)
+                logging.info("Photo téléchargée — stratégie 1 (FichiersExternes natif)")
+                downloaded = True
+            except FileNotFoundError:
+                logging.info(
+                    "Stratégie 1 échouée (404 FichiersExternes) — essai stratégie 2"
+                )
+            except Exception as e:
+                logging.info("Stratégie 1 échouée (%s) — essai stratégie 2", e)
 
         # ── Stratégie 2 : session API + headers Referer/Origin ───────────────
         if not downloaded:
@@ -2622,6 +1268,66 @@ def identites(clientinfo):
         )
 
 
+def connexion_demo(message):
+    """Connecte un équipement de démonstration par identifiants.
+
+    Chemin réservé aux serveurs de ``pronote_demo.HOTES_DEMO``. La démonstration
+    ne délivre aucun jeton d'application mobile : sans cette voie, aucun compte
+    de démonstration ne peut être enregistré, et il faut éprouver le plugin sur
+    les données scolaires d'un enfant réel.
+
+    Le mot de passe arrive **en clair** dans le message. Les anciennes fonctions
+    Connectparent()/Connect() lui appliquaient ``my_decrypt()``, ce qui ne
+    correspond plus à ce que Jeedom transmet : « password » ne figure pas dans
+    ``$_encryptConfigKey`` côté PHP. Les réveiller telles quelles aurait
+    réintroduit ce décalage, d'où cette fonction distincte.
+
+    Args:
+        message: dictionnaire reçu du socket Jeedom.
+
+    Returns:
+        Le client pronotepy connecté, ou None si la connexion échoue. La liste
+        des enfants n'est pas rendue : la section de collecte la reconstruit
+        depuis ``client.children``.
+    """
+    url = (message.get("url") or message.get("TokenUrl") or "").strip()
+    login = (message.get("login") or "").strip()
+    password = message.get("password") or ""
+    enfant = (message.get("enfant") or "").strip()
+    est_parent = "parent.html" in url
+
+    try:
+        classe = pronotepy.ParentClient if est_parent else pronotepy.Client
+        client = classe(url, login, password)
+        if not client.logged_in:
+            logging.error(
+                "Compte de démonstration : identifiants refusés pour %s", url
+            )
+            return None
+    except Exception as e:
+        if is_ip_suspension_error(e):
+            raise
+        logging.error(
+            "Compte de démonstration : connexion impossible (%s) — %s",
+            type(e).__name__,
+            e,
+        )
+        return None
+
+    if est_parent:
+        listenfant = [c.name for c in client.children]
+        cible = enfant if enfant in listenfant else (listenfant[0] if listenfant else "")
+        if not cible:
+            logging.error("Compte de démonstration parent sans enfant.")
+            return None
+        client.set_child(cible)
+        logging.info("Compte de démonstration : connecté à l'enfant %s", cible)
+    else:
+        logging.info("Compte de démonstration : connecté en tant qu'élève")
+
+    return client
+
+
 def GetTokenFromLogin(Account, pin="4321", uuid=None):
     """Génère un jeton de connexion (credentials) à partir d'un compte déjà connecté."""
     qrcode_data = Account.request_qr_code_data(pin)
@@ -2643,79 +1349,6 @@ def RenewToken(client):
         return data["Token"]
     except Exception as e:
         logging.error("Un erreur est retourné sur le traitement des tokens: %s", e)
-
-
-def Connectparent(pronote_url, login, password, ent, enfant):
-    # Je valide que j'ai les bonnes informations pour me connecter en tant que Parent
-    try:
-        if login == "":
-            logging.error("Pas de login reçu sur le daemon")
-            return None, []
-        if pronote_url == "":
-            logging.error("Pas d'URL reçue sur le daemon")
-            return None, []
-        if password != "":
-            password = my_decrypt(password)
-        else:
-            logging.error("Pas de password reçu sur le daemon")
-            return None, []
-        # Maintenant j'essaye de me connecter
-        client = pronotepy.ParentClient(pronote_url, login, password, ent)
-        logging.info("Je suis connecté en tant que parent")
-
-        # je récupére la liste des enfants
-        listenfant = []
-        # je retourne la liste d'enfant du compte parent
-        for child in client.children:
-            logging.debug("Listes des enfants trouvé du compte Parent : %s", child.name)
-            listenfant.append(child.name)
-        # Si pas d'enfant  par défault je prend le premier enfant
-        logging.debug("Je me connecte à l''enfant %s", enfant)
-        if enfant == "":
-            client.set_child(listenfant[0])
-            logging.info("Je suis connecté à l'enfant par défault %s", listenfant[0])
-        else:
-            # Pour mettre à jour la liste d'enfant, je vérifie toujorus la liste
-            client.set_child(enfant)
-            logging.info("Je suis connecté à l'enfant %s", enfant)
-        return client, listenfant
-    except Exception as e:
-        line_number = e.__traceback__.tb_lineno if e.__traceback__ else "unknown"
-        logging.error("Connection parent échouée : ligne %s - %s", line_number, e)
-        return None, []
-
-
-def Connect(pronote_url, login, password, ent):
-    if login == "":
-        logging.error("Pas de login reçu sur le daemon")
-        return None
-
-    if pronote_url != "":
-        if ent == "":
-            if pronote_url.endswith(
-                ".index-education.net/pronote/eleve.html?login=true"
-            ):
-                pronote_url = pronote_url[: -len("?login=true")]
-                logging.info("URL modifiée :", pronote_url)
-        elif pronote_url.endswith(".index-education.net/pronote/eleve.html"):
-            pronote_url += "?login=true"
-            logging.info("URL modifiée : %s", pronote_url)
-        logging.debug("L'url pour se connecter est : %s", pronote_url)
-    else:
-        logging.error("Pas d'URL reçue sur le daemon")
-        return None
-    if password != "":
-        password = my_decrypt(password)
-    else:
-        logging.error("Pas de password reçu sur le daemon")
-        return None
-    try:
-        client = pronotepy.Client(pronote_url, login, password, ent)
-        logging.info("Je suis connecté")
-        return client
-    except Exception as e:
-        logging.error("Connection échouée : %s", e)
-        return None
 
 
 def check_and_update_failed_attempts(eqLogicId, increment=False):
@@ -2793,7 +1426,9 @@ def load_persistent_token(eqLogicId):
     """
     try:
         data_dir = _data_dir
-        file_path = os.path.join(data_dir, str(eqLogicId), "enfant.ProJote.json.txt")
+        file_path = os.path.join(
+            _dossier_equipement(data_dir, eqLogicId), "enfant.ProJote.json.txt"
+        )
 
         if not os.path.exists(file_path):
             logging.info("Fichier token persistant non trouvé : %s", file_path)
@@ -3000,10 +1635,268 @@ def load_persistent_token(eqLogicId):
         return None, None, None
 
 
-def process_message(message):
+# Dernière valeur relevée pour chaque onglet, par équipement. Sert à deux
+# choses : renvoyer à Jeedom la valeur conservée d'un onglet sauté par cadence,
+# et celle d'un onglet dont la collecte vient d'échouer.
+#
+# En mémoire seulement, volontairement. Ce cache ne protège de rien de durable :
+# après un redémarrage du démon, le premier cycle relève tout, ce qui était déjà
+# le comportement. L'écrire sur disque ajouterait des écritures à chaque cycle,
+# un format à faire évoluer et une corruption possible, pour éviter une seule
+# collecte complète après un redémarrage.
+_cache_collecte = {}
+_cache_collecte_lock = threading.Lock()
+
+# Seuls ces deux onglets remontent leur erreur dans la charge, comme avant :
+# jeeProJote.php ne lit « error » que si connection_status vaut disconnected ou
+# error, mais élargir la règle changerait la charge sans nécessité.
+_ONGLETS_A_ERREUR_REMONTEE = ("Emploi_du_temps", "Notes")
+
+
+def _echec_rendu(valeur):
+    """Motif de l'échec que ce rendu de collecteur porte, ou None s'il est bon.
+
+    Les collecteurs ne lèvent pas : ils rattrapent leurs propres erreurs et
+    rendent une structure vide, assortie d'une clé ``error``. Sans lecture de
+    cette clé, un onglet illisible était indiscernable d'un onglet vide —
+    l'onglet « Présence » refusé écrivait ``Nb_absences = 0``, ``Nb_retard = 0``,
+    ``Nb_punitions = 0`` et des listes vides, statut « Connecté », sans qu'aucun
+    scénario branché sur ces compteurs puisse se déclencher. Le 17 septembre
+    2026 sur l'équipement 20, quatre commandes sont ainsi passées à zéro sur un
+    simple « La page a expiré ! (11) ».
+
+    Un rendu ``None`` compte aussi : aucun collecteur n'en rend en marche
+    normale, c'est la trace d'un ``except`` de dernier recours qui a laissé la
+    fonction retomber sans valeur.
+
+    Une structure sans ``error`` est prise pour argent comptant, y compris
+    vide : c'est ce qui permet à un compteur de redescendre légitimement à zéro
+    — une absence régularisée, une punition purgée — au lieu d'être figé par le
+    repli.
     """
-    Traite un message reçu depuis le socket Jeedom.
-    Appelé séquentiellement par le thread worker unique (_worker_loop).
+    if valeur is None:
+        return "aucune donnée rendue par le collecteur"
+    if isinstance(valeur, dict) and "error" in valeur:
+        return valeur["error"]
+    return None
+
+
+def _collecteurs(message):
+    """Table des onglets : clé de la charge, libellé de journal, appel.
+
+    L'ordre est celui de la collecte linéaire d'origine : les journaux d'un
+    cycle restent comparables à ceux des versions précédentes.
+    """
+    return (
+        ("Emploi_du_temps", "l'emploi du temps", Emploidutemps),
+        ("Notes", "les notes", notes),
+        ("Periodes", "les dates de période", periodes),
+        ("Menus", "les menus", menus),
+        ("Messages", "la messagerie", messages),
+        (
+            "Notifications",
+            "les notifications",
+            lambda c: notifications(
+                c,
+                pieces_jointes.reglages(message),
+                _dossier_equipement(_data_dir, message.get("CmdId")),
+            ),
+        ),
+        ("Absences", "les absences", absences),
+        ("Retards", "les retards", retards),
+        ("Punitions", "les punitions", punitions),
+        ("Devoirs", "les devoirs", lambda c: devoirs(c, _fenetre_devoirs(message))),
+        ("Competences", "les évaluations", evaluations),
+        ("Evenements", "les évènements de vie scolaire", evenements_vie_scolaire),
+        ("Ical", "l'ICAL", ical),
+    )
+
+
+def collecter(client, eq_id, message, jsondata):
+    """Relève les onglets Pronote et remplit ``jsondata``.
+
+    Deux changements par rapport à la collecte linéaire d'origine :
+
+    * **Chaque onglet est isolé.** Les collecteurs rattrapent déjà leurs propres
+      erreurs, mais rien ne protégeait d'une exception inattendue : elle
+      remontait jusqu'au gestionnaire de ``process_message``, qui abandonnait le
+      cycle entier. Tout ce qui avait été relevé avant était perdu, et Jeedom ne
+      recevait qu'une erreur. Un onglet qui tombe ne coûte désormais que
+      lui-même.
+    * **Chaque onglet suit sa cadence** (cadence.py). Un onglet sauté n'est pas
+      absent de la charge : sa dernière valeur connue y est replacée. Jeedom
+      reçoit toujours une charge complète — indispensable, car jeeProJote.php
+      reconstruit le widget entièrement à partir d'elle, et une clé manquante
+      viderait la section correspondante.
+    * **Un onglet qui rend une erreur est un onglet en échec**, au même titre
+      qu'un onglet qui lève : même repli sur la valeur du relevé précédent. Les
+      collecteurs ne lèvent pas, ils rendent une structure vide accompagnée d'un
+      ``error`` (cf. ``_echec_rendu``) ; sans cette lecture, un onglet Présence
+      refusé faisait écrire à Jeedom quatre compteurs à zéro parfaitement
+      silencieux. Un rendu **sans** ``error`` reste pris tel quel, vide ou non :
+      un compteur doit pouvoir redescendre à zéro pour de bon.
+
+    ``SuspensionIP`` hérite de ``BaseException`` : elle traverse ce filet sans
+    être rattrapée, comme prévu, pour arrêter le cycle immédiatement.
+
+    Args:
+        client: client pronotepy connecté.
+        eq_id: identifiant de l'équipement Jeedom.
+        message: message reçu du socket (porte la fenêtre des devoirs).
+        jsondata: charge en cours de construction, complétée sur place.
+
+    Returns:
+        dict: statut de chaque onglet (cf. cadence.FRAIS / GARDE / REPLI / ECHEC).
+    """
+    eq = _id_equipement(eq_id)
+    maintenant = time.time()
+    with _cache_collecte_lock:
+        cache = _cache_collecte.setdefault(eq, {"valeurs": {}, "horodatages": {}})
+    statuts = {}
+    # Motifs déjà signalés en ERREUR sur ce cycle. Quatre onglets partagent
+    # l'onglet « Présence » : un seul refus leur faisait écrire quatre erreurs
+    # identiques, à la même seconde, pour une cause unique. Retour d'un
+    # bêta-testeur le 19 septembre 2026. Le premier alerte, les suivants s'y
+    # rattachent sans crier — ils n'apportent aucune information nouvelle.
+    motifs_signales = set()
+    # Onglets que l'utilisateur ne suit pas (cases de la page de configuration).
+    # Leurs commandes ne sont pas créées côté Jeedom : ne rien envoyer est donc
+    # cohérent, et surtout aucune requête n'est faite vers Pronote.
+    coupes = set(message.get("OngletsDesactives") or [])
+
+    for cle, libelle, appel in _collecteurs(message):
+        if cle in coupes:
+            statuts[cle] = cadence.COUPE
+            logging.info("Je saute %s : onglet non suivi pour cet équipement.", libelle)
+            continue
+        connu = cache["valeurs"].get(cle)
+        if not cadence.doit_collecter(cle, cache["horodatages"].get(cle), maintenant):
+            jsondata[cle] = connu
+            statuts[cle] = cadence.GARDE
+            logging.info(
+                "Je conserve %s : relevé il y a moins de %d min.",
+                libelle,
+                cadence.periode(cle) // 60,
+            )
+            continue
+
+        logging.info("Je récupére %s", libelle)
+        try:
+            valeur = appel(client)
+        except Exception as e:
+            if connu is None:
+                statuts[cle] = cadence.ECHEC
+                logging.error(
+                    "Échec de la collecte de %s : %s. Aucune valeur antérieure, "
+                    "cet onglet sera absent de ce cycle.",
+                    libelle,
+                    e,
+                )
+            else:
+                jsondata[cle] = connu
+                statuts[cle] = cadence.REPLI
+                logging.error(
+                    "Échec de la collecte de %s : %s. La valeur du relevé "
+                    "précédent est conservée.",
+                    libelle,
+                    e,
+                )
+            logging.debug("Traceback complet : %s", traceback.format_exc())
+            continue
+
+        motif = _echec_rendu(valeur)
+        if motif is not None:
+            if cle in _ONGLETS_A_ERREUR_REMONTEE:
+                jsondata["error"] = motif
+            deja_dit = motif in motifs_signales
+            motifs_signales.add(motif)
+            suite = (
+                "Aucune valeur antérieure, cet onglet sera absent de ce cycle."
+                if connu is None
+                else "La valeur du relevé précédent est conservée."
+            )
+            if connu is not None:
+                jsondata[cle] = connu
+            statuts[cle] = cadence.ECHEC if connu is None else cadence.REPLI
+            if deja_dit:
+                # Même cause, déjà signalée à l'instant : la répéter en erreur
+                # ferait passer un incident pour quatre.
+                logging.info(
+                    "Collecte en erreur pour %s, même cause que ci-dessus. %s",
+                    libelle,
+                    suite,
+                )
+            else:
+                logging.error("Collecte en erreur pour %s : %s. %s", libelle, motif, suite)
+            continue
+
+        jsondata[cle] = valeur
+        statuts[cle] = cadence.FRAIS
+        cache["valeurs"][cle] = valeur
+        cache["horodatages"][cle] = maintenant
+
+    _resume = {}
+    for statut in statuts.values():
+        _resume[statut] = _resume.get(statut, 0) + 1
+    logging.info(
+        "Collecte terminée : %s.",
+        ", ".join(f"{n} {s}" for s, n in sorted(_resume.items())) or "rien",
+    )
+    return statuts
+
+
+def process_message(message):
+    """Traite une demande de mise à jour pour UN équipement.
+
+    C'est le cycle complet, de la connexion à Pronote jusqu'au renvoi des
+    données à Jeedom. Appelée par le thread worker unique, jamais directement :
+    les équipements sont traités l'un après l'autre.
+
+    Déroulé
+    -------
+    0. **Contrôle de la clé API.** Le message vient du socket ; une clé qui ne
+       correspond pas est rejetée sans rien faire d'autre.
+
+    1. **Connexion.** Trois chemins, et trois seulement :
+         - compte de démonstration → connexion par identifiants publics ;
+         - jeton complet → ``token_login()`` ; si PRONOTE le refuse, une seconde
+           tentative avec le jeton rangé par ``token_secours`` — le seul
+           rattrapage possible sans intervention de l'utilisateur ;
+         - ni l'un ni l'autre → « Aucun token disponible », on rend la main.
+       Le disjoncteur (``check_and_update_failed_attempts``) bloque en amont un
+       équipement dont le jeton a été refusé trop souvent : insister ferait
+       tourner le jeton pour rien et rapprocherait d'une suspension d'IP.
+
+    2. **Identité et photo.** Nom, classe, établissement, enfants du compte
+       parent, puis téléchargement de la photo si sa source le prévoit.
+
+    3. **Collecte des onglets** — ``collecter()``, qui applique les cadences et
+       isole chaque onglet. C'est là que passe l'essentiel du temps.
+
+    4. **Nouveautés depuis le cycle précédent.** Comparaison à l'index
+       « déjà vu » pour alimenter ``nouvelle_note`` et ``nouveau_devoir``, les
+       commandes sur lesquelles se branchent les scénarios.
+
+    5. **Renouvellement du jeton, en tout dernier.** PRONOTE fait tourner le
+       jeton à chaque authentification et n'accepte que le dernier émis : un
+       jeton capturé au début du cycle serait déjà périmé à la fin. D'où
+       ``RenewToken()`` ici, et pas plus tôt.
+
+    6. **Envoi à Jeedom** par ``jeedom_com.send_change_immediate()``, qui appelle
+       jeeProJote.php en HTTP.
+
+    Ce qui peut l'interrompre
+    ------------------------
+    ``SuspensionIP`` traverse volontairement tous les filets (elle hérite de
+    ``BaseException``) : quand PRONOTE suspend l'adresse IP, chaque requête
+    supplémentaire allonge le blocage, le cycle s'arrête donc immédiatement et
+    une fenêtre de pause est ouverte côté Jeedom.
+
+    Toute autre exception est rattrapée ici : l'équipement est signalé en erreur,
+    et le worker passe au suivant.
+
+    Args:
+        message: dictionnaire reçu du socket (CmdId, jetons, réglages).
     """
     eq_id = str(message.get("CmdId", ""))
     try:
@@ -3018,6 +1911,33 @@ def process_message(message):
                 }
             )
             return
+
+        # Fenêtre de pause : Pronote a suspendu l'IP de la box, on ne tente rien.
+        # Insister pendant la suspension ne ferait que la prolonger.
+        remaining = ip_suspension_remaining()
+        if remaining > 0:
+            with _ip_suspension_lock:
+                until = _ip_suspension["until"]
+                level = _ip_suspension["level"]
+            logging.warning(
+                "Équipement %s : mise à jour ignorée, l'adresse IP est suspendue "
+                "par Pronote. Reprise prévue à %s (dans %d min).",
+                eq_id,
+                datetime.datetime.fromtimestamp(until).strftime("%H:%M"),
+                remaining // 60 + 1,
+            )
+            notify_ip_suspension(eq_id, until, remaining, level)
+            return
+
+        # ========================================================
+        #   0 : Cas particulier des serveurs de démonstration
+        # ========================================================
+        # La démonstration ne délivre aucun jeton d'application mobile : la
+        # connexion s'y fait par identifiants, à chaque cycle. Le test porte sur
+        # l'hôte (cf. pronote_demo), jamais sur un réglage — un établissement
+        # réel ne doit pas pouvoir emprunter ce chemin.
+        mode_demo = est_compte_demo(message)
+
         # ========================================================
         #   1 : On se connecte avec le Token réçu par défault
         # ========================================================
@@ -3026,9 +1946,30 @@ def process_message(message):
         all_keys_present = True
         for key in required_keys:
             if key not in message or not message[key].strip():
-                logging.error("Information de Token manquante ou vide : %s", key)
+                if not mode_demo:
+                    logging.error("Information de Token manquante ou vide : %s", key)
                 all_keys_present = False
-        if all_keys_present:
+        if mode_demo:
+            # Le cas démonstration passe AVANT le jeton, et non après : une
+            # validation antérieure a pu laisser des champs Token_* renseignés,
+            # qui enverraient le cycle sur un chemin voué à l'échec.
+            client = connexion_demo(message)
+            if client is None:
+                jeedom_com.send_change_immediate(
+                    {
+                        "error": (
+                            "Compte de démonstration : identifiants refusés. "
+                            "Vérifiez l'identifiant et le mot de passe."
+                        ),
+                        "CmdId": message.get("CmdId", ""),
+                        "connection_status": "disconnected",
+                    }
+                )
+                return
+            # `enfant` n'est pas repris ici : la section de collecte lit
+            # l'enfant directement sur le client, jamais une variable locale.
+            tokenconnected = "false"
+        elif all_keys_present:
             logging.debug(
                 "Toutes les informations de Token sont présentes et non vides. Je me connecte avec le Token"
             )
@@ -3094,10 +2035,29 @@ def process_message(message):
                         uuid=message.get("TokenUuid", "ProJote"),
                     )
             except Exception as e:
-                logging.error(
-                    "Token invalide, regénérer le QR CODE ou re valider le compte : %s",
-                    e,
-                )
+                # Suspension d'IP : le token n'est pas en cause, on ne doit ni
+                # incrémenter le circuit breaker ni conseiller de rescanner le QR.
+                if is_ip_suspension_error(e):
+                    trigger_ip_suspension(eqLogicId=eqLogicId, exc=e)
+                    return
+                if is_authentification_refusee(e):
+                    # Le refus lui-même n'est pas expliqué par PRONOTE : un jeton
+                    # périmé et un serveur qui refuse temporairement de répondre
+                    # laissent exactement la même trace. N'affirmer ni l'un ni
+                    # l'autre — d'autant que le jeton de secours est essayé juste
+                    # après, et qu'il répare le cas le plus fréquent sans que
+                    # l'utilisateur ait à toucher à quoi que ce soit.
+                    logging.error(
+                        "Authentification refusée par Pronote (%s). Le jeton de "
+                        "secours va être essayé. Si les cycles suivants échouent "
+                        "aussi, alors seulement revalidez le compte.",
+                        e,
+                    )
+                else:
+                    logging.error(
+                        "Connexion au jeton impossible : %s",
+                        e,
+                    )
                 _erreur_connexion = e
                 client = None
             # Le jeton transmis par Jeedom est refusé : avant d'exiger un
@@ -3152,6 +2112,11 @@ def process_message(message):
                                 "à jour redescendra vers Jeedom en fin de cycle."
                             )
                     except Exception as e:
+                        # La suspension peut aussi n'apparaître qu'ici : on ouvre
+                        # la fenêtre de pause plutôt que d'accuser le jeton.
+                        if is_ip_suspension_error(e):
+                            trigger_ip_suspension(eqLogicId=_eq_id, exc=e)
+                            return
                         logging.error(
                             "Le jeton de secours a été refusé lui aussi : %s", e
                         )
@@ -3162,6 +2127,8 @@ def process_message(message):
             # credentials = client.export_credentials()
             if client is not None and client.logged_in:
                 tokenconnected = "true"
+                # Pronote répond de nouveau : on referme la fenêtre de pause.
+                clear_ip_suspension()
                 logging.debug(
                     "Onglets autorisés par Pronote pour ce compte : %s",
                     getattr(client.communication, "authorized_onglets", None),
@@ -3175,10 +2142,60 @@ def process_message(message):
                             "timestamp": time.time(),
                             "blocked_until": 0,
                         }
+            elif not token_secours.erreur_de_jeton(_erreur_connexion):
+                # Pronote ou l'ENT n'a pas répondu : le jeton n'est pas en cause
+                # et il n'y a rien à revalider. Compter l'incident comme une
+                # tentative refusée rapprochait du blocage « Token expiré. Trop
+                # de tentatives échouées » — et le statut « disconnected »
+                # faisait annoncer « Session expirée, rescannez le QR code » sur
+                # un compte dont le cycle suivant se reconnectait tout seul.
+                eqLogicId = message.get("CmdId", "")
+                annonce = notifier_injoignable(eqLogicId, _erreur_connexion)
+                logging.warning(
+                    "Équipement %s : %s. Le jeton n'est pas en cause, le compteur "
+                    "d'échecs n'est pas incrémenté. Détail : %s",
+                    eqLogicId,
+                    annonce,
+                    _erreur_connexion,
+                )
+                return
             else:
-                logging.error("Connection avec le Token échouée. Regénérez le QR code.")
+                logging.error(
+                    "Tous les jetons disponibles ont été refusés pour l'équipement %s.",
+                    message.get("CmdId", ""),
+                )
                 eqLogicId = message.get("CmdId", "")
                 check_and_update_failed_attempts(eqLogicId, increment=True)
+                # Prévenir Jeedom de l'échec. Sans cet envoi, la commande
+                # Statut_Connexion restait figée sur la valeur du dernier cycle
+                # réussi — relevée à près de quatre mois sur un équipement — et
+                # le widget continuait d'afficher notes et emploi du temps
+                # périmés comme s'ils étaient du jour. Le chemin « aucun jeton »
+                # juste en dessous prévenait déjà ; celui-ci l'avait oublié.
+                # Le message part vers le widget et le centre de messages : il
+                # doit parler à l'utilisateur. Un refus d'authentification se
+                # présente sous la forme d'un KeyError sur une clé d'enveloppe
+                # (« 'dataSec' ») — inutile de le lui montrer, cela n'aide qu'à
+                # lire les logs. Tout autre détail, lui, est conservé : il peut
+                # nommer une réponse inattendue du serveur.
+                detail = "" if is_authentification_refusee(_erreur_connexion) else (
+                    str(_erreur_connexion).strip() if _erreur_connexion else ""
+                )
+                # Ne pas affirmer que le jeton est périmé : Pronote ne dit pas
+                # pourquoi il refuse, et un refus isolé se répare souvent seul au
+                # cycle suivant. On ne demande une revalidation que si cela dure.
+                jeedom_com.send_change_immediate(
+                    {
+                        "error": (
+                            "Pronote a refusé la connexion"
+                            + (" (" + detail + ")" if detail else "")
+                            + ". Si cela se répète au prochain cycle, revalidez "
+                            "le compte (QR code ou identifiants)."
+                        ),
+                        "CmdId": eqLogicId,
+                        "connection_status": "disconnected",
+                    }
+                )
                 return
         else:
             logging.error(
@@ -3208,7 +2225,11 @@ def process_message(message):
                 "Validation Token %s",
                 tokenconnected,
             )
-            if (tokenconnected == "true") and ("parent.html" in message["TokenUrl"]):
+            # Se fier à l'enfant sélectionné plutôt qu'au mode de connexion :
+            # un compte de démonstration parent n'a pas de jeton, et « TokenUrl »
+            # peut manquer — l'ancien test partait alors sur l'identité du
+            # parent au lieu de celle de l'enfant.
+            if getattr(client, "_selected_child", None):
                 logging.debug("Le nom de l'élève %s", client._selected_child.name)
                 jsondata["Eleve"] = identites(client._selected_child)
                 # Ajouter la liste des enfants pour les comptes parents
@@ -3236,54 +2257,20 @@ def process_message(message):
             # Je valide que le fichier équipement est à jours
             # je lance la foncton qui recherche si le nom de l'enfant à changer dans l'équipement
             Checkeleve(client, message["CmdId"])
-            # J'ajoute l'emploi du temps
-            logging.info("Je récupére l'emploi du temps")
-            edt_data = Emploidutemps(client)
-            jsondata["Emploi_du_temps"] = edt_data
-            if "error" in edt_data:
-                jsondata["error"] = edt_data["error"]
-            # J'ajoute les notes
-            logging.info("Je récupére les notes")
-            notes_data = notes(client)
-            jsondata["Notes"] = notes_data
-            if "error" in notes_data:
-                jsondata["error"] = notes_data["error"]
-            # J'ajoute les dates de la période en cours
-            logging.info("Je récupére les dates de période")
-            jsondata["Periodes"] = periodes(client)
-            # j'ajoute les menus
-            logging.info("Je récupére les menus")
-            jsondata["Menus"] = menus(client)
-            # j'ajoute la messagerie (discussions Pronote)
-            logging.info("Je récupére la messagerie")
-            jsondata["Messages"] = messages(client)
-            # J'ajoute les Notifications
-            logging.info("Je récupére les notifications")
-            jsondata["Notifications"] = notifications(client)
-            # j'ajoutes les absences
-            logging.info("Je récupére les absences")
-            jsondata["Absences"] = absences(client)
-            # J'ajoutes les retards
-            logging.info("Je récupére les retards")
-            jsondata["Retards"] = retards(client)
-            # J'ajoutes les punitions
-            logging.info("Je récupére les punitions")
-            jsondata["Punitions"] = punitions(client)
-            # J'ajoute les devoirs
-            logging.info("Je récupére les devoirs")
-            jsondata["Devoirs"] = devoirs(client)
-            # J'ajoutes des évaluations -- à finir
-            logging.info("Je récupére les évaluations")
-            jsondata["Competences"] = evaluations(client)
-            # J'ajoutes l'ICAL
-            logging.info("Je récupére l'ICAL")
-            jsondata["Ical"] = ical(client)
+            # Collecte des douze onglets. Chacun est isolé du voisin et suit sa
+            # propre cadence — voir collecter() et cadence.py.
+            jsondata["Collecte"] = collecter(client, message["CmdId"], message, jsondata)
+            notes_data = jsondata.get("Notes") or {}
             # Détection des nouveautés depuis la sync précédente (P3, v1.1.0)
             try:
                 _seen = _load_seen_index(_data_dir, message["CmdId"])
-                _dev = jsondata["Devoirs"] if isinstance(jsondata["Devoirs"], dict) else {}
-                _abs = jsondata["Absences"] if isinstance(jsondata["Absences"], dict) else {}
-                _pun = jsondata["Punitions"] if isinstance(jsondata["Punitions"], dict) else {}
+                # .get() et non [] : depuis la collecte isolée (v1.5.0), un onglet
+                # dont la collecte a échoué sans valeur antérieure connue est absent
+                # de la charge. Une clé manquante ne doit pas priver de détection
+                # les deux autres.
+                _dev = jsondata.get("Devoirs") if isinstance(jsondata.get("Devoirs"), dict) else {}
+                _abs = jsondata.get("Absences") if isinstance(jsondata.get("Absences"), dict) else {}
+                _pun = jsondata.get("Punitions") if isinstance(jsondata.get("Punitions"), dict) else {}
                 _deltas, _new_index = compute_deltas(
                     _seen,
                     notes_data.get("note", []) if isinstance(notes_data, dict) else [],
@@ -3316,7 +2303,20 @@ def process_message(message):
                 }
             )
             return False
+    except SuspensionIP as e:
+        # Levée par le garde posé sur pronotepy.post : une suspension est apparue
+        # en cours de cycle. Elle a traversé les except Exception des collecteurs,
+        # le cycle s'est donc arrêté à la première requête refusée. On n'envoie
+        # pas le jsondata partiel : Jeedom conserve ses valeurs précédentes au
+        # lieu d'être écrasé par des données vides.
+        trigger_ip_suspension(eqLogicId=message.get("CmdId", ""), exc=e)
+        return
     except Exception as e:
+        # Filet pour les chemins qui ne passent pas par post() — la connexion
+        # initiale, par exemple, où la suspension est vue dans initialise().
+        if is_ip_suspension_error(e):
+            trigger_ip_suspension(eqLogicId=message.get("CmdId", ""), exc=e)
+            return
         line_number = e.__traceback__.tb_lineno if e.__traceback__ else "unknown"
         error_msg = f"Erreur d'éxécution du daemon : ligne {line_number} - {str(e)}"
         logging.error(error_msg)
@@ -3379,7 +2379,7 @@ def _worker_loop():
             _worker_eq_id = eq_id
             _worker_eq_start = time.time()
         # Nouveau cycle : on réessaie l'onglet Présence, un droit a pu être accordé.
-        _presence_refusee.discard(str(eq_id))
+        _oublier_refus_presence(eq_id)
         logging.info(
             "=== Début traitement équipement %s (file restante : %d) ===",
             eq_id,
@@ -3392,13 +2392,20 @@ def _worker_loop():
                 lambda: process_message(message), _WORKER_TIMEOUT
             )
             if not finished:
-                logging.error(
+                # Le délai est dépassé parce qu'en face personne ne répond : le
+                # jeton n'y est pour rien. Incrémenter le circuit breaker ici
+                # rapprochait du blocage « Token expiré. Trop de tentatives
+                # échouées » alors que rien n'était expiré — deux cycles perdus
+                # suffisaient, le 20 octobre 2026, à faire annoncer une session
+                # expirée sur un compte valide.
+                logging.warning(
                     "ProJote — équipement %s : traitement abandonné (timeout dur %ds, "
-                    "Pronote/ENT injoignable ?). Circuit breaker incrémenté, passage au suivant.",
+                    "Pronote/ENT injoignable ?). Le jeton n'est pas en cause : "
+                    "compteur d'échecs inchangé, passage au suivant.",
                     eq_id,
                     _WORKER_TIMEOUT,
                 )
-                check_and_update_failed_attempts(eq_id, increment=True)
+                notifier_injoignable(eq_id, motif=MOTIF_DELAI)
                 with _queued_eq_lock:
                     _queued_eq.discard(eq_id)
         except Exception as e:
@@ -3559,6 +2566,11 @@ def _run_daemon():
 
     jeedom_utils.set_log_level(_log_level)
 
+    # Après set_log_level(), qui installe les handlers : un filtre posé avant
+    # serait perdu. Avant toute lecture du socket, en revanche — c'est là que
+    # les identifiants arrivent.
+    installer_filtre_secrets()
+
     # Filet de sécurité sur le jeton : PRONOTE le renouvelle à chaque
     # authentification et refuse tout jeton antérieur. On le range sur disque
     # dès qu'il change, pour pouvoir réparer la connexion sans redemander un
@@ -3584,6 +2596,12 @@ def _run_daemon():
     # Initialiser les variables globales pour les messages Jeedom
     _callback_url = _callback
     _apikey_global = _apikey
+
+    # Restaure une éventuelle fenêtre de pause « IP suspendue » laissée par une
+    # exécution précédente : sans cela, un redémarrage du démon repartirait
+    # aussitôt en requêtes et prolongerait la suspension.
+    load_ip_suspension()
+    _installer_garde_suspension()
 
     signal.signal(signal.SIGINT, handler)
     signal.signal(signal.SIGTERM, handler)

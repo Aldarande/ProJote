@@ -26,11 +26,29 @@ Arguments attendus en ligne de commande :
   --Loglevel  : Niveau de verbosité des logs (debug, info, warning, error)
 """
 
+# Importés hors du bloc try : sys sert dès la configuration du logging, et le
+# gestionnaire d'erreurs final s'appuie sur pronote_errors pour choisir le code
+# de sortie — y compris si l'import de pronotepy échoue.
+import sys
+
+from pronote_demo import est_serveur_demo
+from pronote_errors import (
+    DECHIFFREMENT_EXIT_CODE,
+    ENT_INCONNU_EXIT_CODE,
+    IDENTIFIANTS_REFUSES_EXIT_CODE,
+    IP_SUSPENSION_EXIT_CODE,
+    NO_MOBILE_TOKEN_EXIT_CODE,
+    DechiffrementImpossible,
+    NoMobileTokenError,
+    is_ip_suspension_error,
+    is_missing_mobile_token,
+    ip_suspension_reason,
+)
+
 try:
     # TO DO :: add log to plugin for troubleshoote
     import pronotepy
     from pronotepy.ent import *
-    import sys
     import json
     import logging
     logging.basicConfig(
@@ -44,6 +62,7 @@ try:
     import datetime
     import requests
     import argparse
+    import traceback
 
     # Chiffrement
     import hashlib
@@ -55,6 +74,7 @@ try:
     # PRONOTE >= 2026.2.5 ne chiffre plus le challenge d'authentification,
     # ce qui fait échouer TOUS les modes de connexion de pronotepy 2.15.6.
     import pronote_compat
+    import secret_jeedom
 
     pronote_compat.apply()
 
@@ -79,26 +99,24 @@ try:
 
         Audit sécurité (P2c, juin 2026) : dérivation correcte — l'API key Jeedom
         est un secret aléatoire à forte entropie (pas une valeur prévisible),
-        SHA-256 suffit comme KDF dans ce cas. Voir SECURITY-AUDIT.md pour les
-        limites connues (CBC non authentifié, fallback brut en cas d'échec).
+        SHA-256 suffit comme KDF dans ce cas. Voir SECURITY-AUDIT.md pour la
+        limite connue restante (CBC non authentifié).
+
+        Raises:
+            DechiffrementImpossible: le secret est illisible. Renvoyer le
+                chiffré brut, comme le faisait cette fonction, l'envoyait tel
+                quel à Pronote comme mot de passe : l'échec était garanti et
+                muet (SECURITY-AUDIT.md, finding L1).
         """
         if not data:
             return ""
         if passphrase is None:
-            passphrase = hashlib.sha256(apikey.encode()).hexdigest()
+            passphrase = secret_jeedom.cle_depuis_apikey(apikey)
         try:
-            unpad = lambda s: s[: -s[-1]]
-            key = binascii.unhexlify(passphrase)
-            decoded_raw = base64.b64decode(data)
-            encrypted = json.loads(decoded_raw.decode("ascii"))
-            encrypted_data = base64.b64decode(encrypted["data"])
-            iv = base64.b64decode(encrypted["iv"])
-            cipher = AES.new(key, AES.MODE_CBC, iv)
-            decrypted = cipher.decrypt(encrypted_data)
-            return unpad(decrypted).decode("ascii").rstrip()
-        except Exception as e:
-            logging.error("Cannot decrypt datas in LoginConnect: %s", e)
-            return data  # Retourne brut si échec (fallback compatibilité)
+            return secret_jeedom.dechiffrer(data, passphrase)
+        except DechiffrementImpossible as e:
+            logging.error("Déchiffrement impossible dans LoginConnect : %s", e)
+            raise
 
     # Import de l'ENT
     def class_for_name(module_name, class_name):
@@ -179,6 +197,12 @@ try:
 
             return client  # , listenfant
 
+        except DechiffrementImpossible:
+            # Le secret est illisible, pas les identifiants : laisser ce filet
+            # l'avaler donnerait « Connection parent échouée », qui envoie
+            # chercher la panne du mauvais côté. Le gestionnaire global le nomme
+            # et termine sur le code de sortie dédié.
+            raise
         except Exception as e:
             line_number = e.__traceback__.tb_lineno
             logging.error("Connection parent échouée : lig. %s -   %s", line_number, e)
@@ -221,8 +245,19 @@ try:
             if apikey:
                 password = my_decrypt(password, apikey)
             client = pronotepy.Client(pronote_url, login, password, ent)
-            logging.info("Je suis connecté")
+            if client.logged_in:
+                logging.info("Je suis connecté")
+            else:
+                # pronotepy ne lève pas sur un refus d'identifiants : il rend un
+                # client dont logged_in vaut False. Le message « Je suis
+                # connecté » était écrit sans condition, y compris sur un échec.
+                logging.error(
+                    "Pronote a refusé les identifiants du compte élève %s.", login
+                )
             return client
+        except DechiffrementImpossible:
+            # Cf. Connectparent : ce n'est pas un échec d'identifiants.
+            raise
         except Exception as e:
             logging.error("Connection échouée :  %s", e)
 
@@ -257,7 +292,11 @@ try:
         last_part = base_url.split("parent.html")[0] + "mobile.parent.html"
 
         qrcode_data["url"] = last_part
-        logging.debug("Les info du QRCode : %s", qrcode_data)
+        # Ne journaliser que l'URL : qrcode_data porte le jetonConnexionAppliMobile,
+        # c'est-à-dire le secret d'authentification du compte. Le mode debug est
+        # précisément celui qu'on active quand la connexion pose problème — le
+        # secret finissait donc en clair dans log/ProJote au pire moment.
+        logging.debug("URL du QRCode : %s", qrcode_data.get("url", ""))
         Token_data = Account.qrcode_login(
             qrcode_data,
             "4321",
@@ -412,7 +451,13 @@ try:
             }
             if backup_token is not None:
                 data["BackupToken"] = backup_token
-            if client._selected_child:
+            # getattr et non accès direct : pronotepy n'assigne `_selected_child`
+            # que dans ParentClient. Sur un compte élève, l'accès direct levait
+            # une AttributeError ici même — donc AVANT le json.dump plus bas, si
+            # bien que le fichier de jeton n'était jamais écrit et que le cycle
+            # suivant annonçait « Token invalide, regénérer le QR CODE » alors
+            # que le jeton n'y était pour rien.
+            if getattr(client, "_selected_child", None):
                 logging.debug(
                     "Je recherche l'enfants : %s", client._selected_child.name
                 )
@@ -432,42 +477,62 @@ try:
                 data["Classe"] = client._selected_child.class_name
                 data["Etablissement"] = client._selected_child.establishment
                 # data["Raw_Parent"] = client._selected_child.raw_resource
-                data["Picture"] = client._selected_child.profile_picture.url
             else:
                 data["Eleve"] = client.info.name
                 data["Class_Name"] = client.info.class_name
                 data["Establishment"] = client.info.establishment
                 data["Parent"] = "0"
-                data["Picture"] = client.info.profile_picture.url
                 data["Classe"] = client.info.class_name
                 data["Etablissement"] = client.info.establishment
-                # Recherche de l'image et téléchargement
-                # Télécharger l'image localement
-            image_filepath = os.path.join(f"{dossier}/{eqid}", "profile_picture.jpg")
-            pronote_session = getattr(
-                getattr(client, "communication", None), "session", None
-            )
-            if client._selected_child:
-                if download_image(
-                    client._selected_child.profile_picture.url,
-                    image_filepath,
-                    pronote_session,
-                ):
-                    data["Local_Picture"] = f"{dossier}/{eqid}/profile_picture.jpg"
-            elif download_image(
-                client.info.profile_picture.url,
-                image_filepath,
-                pronote_session,
-            ):
-                data["Local_Picture"] = f"{dossier}/{eqid}/profile_picture.jpg"
+
+            # ── Photo de profil (optionnelle) ────────────────────────────────
+            # profile_picture vaut None quand le compte n'a pas de photo : c'est
+            # un cas normal côté PRONOTE. Il ne doit JAMAIS faire échouer
+            # l'écriture du fichier, sinon le token de reconnexion est perdu et
+            # la connexion échoue alors même qu'elle a réussi.
+            # getattr : sur un compte élève, `_selected_child` n'existe pas et
+            # l'accès direct levait ici — avant même d'entrer dans le `try`
+            # ci-dessous, donc exactement l'échec que le commentaire ci-dessus
+            # entend prévenir.
+            profil = getattr(client, "_selected_child", None) or client.info
+            try:
+                photo = profil.profile_picture
+            except Exception as e:
+                logging.warning("Photo de profil indisponible : %s", e)
+                photo = None
+
+            if photo is None:
+                logging.info(
+                    "Pas de photo de profil sur ce compte PRONOTE, étape ignorée."
+                )
             else:
-                logging.error("Erreur lors du téléchargement de l'image")
+                data["Picture"] = photo.url
+                image_filepath = os.path.join(
+                    f"{dossier}/{eqid}", "profile_picture.jpg"
+                )
+                pronote_session = getattr(
+                    getattr(client, "communication", None), "session", None
+                )
+                if download_image(photo.url, image_filepath, pronote_session):
+                    data["Local_Picture"] = f"{dossier}/{eqid}/profile_picture.jpg"
+                else:
+                    logging.warning(
+                        "Photo de profil non téléchargée, les initiales seront utilisées."
+                    )
             # Écrire les données au format JSON dans un fichier
             with open(chemin_fichier, "w") as fichier:
                 json.dump(data, fichier, indent=4)
         except Exception as e:
             line_number = e.__traceback__.tb_lineno
-            logging.error("Ecriture du fichier échoué : lig.%s - %s", line_number, e)
+            # Le traceback complet est indispensable : sans lui, un échec ici
+            # n'expose qu'un numéro de ligne, alors qu'il empêche la sauvegarde
+            # du token et donc toute reconnexion ultérieure.
+            logging.error(
+                "Ecriture du fichier échoué : lig.%s - %s\n%s",
+                line_number,
+                e,
+                traceback.format_exc(),
+            )
 
     if __name__ == "__main__":
         # ─────────────────────────────────────────────────────────────────────
@@ -540,11 +605,36 @@ try:
 
         jeedom_utils.set_log_level(_log_level)
 
-        # Je qualifie l'ENT
-        if Ent != "Inconnu" or None:
+        # Je qualifie l'ENT.
+        #
+        # La liste proposée par la page de configuration est figée dans le PHP,
+        # tandis que pronotepy retire et renomme les siens d'une version à
+        # l'autre. Un choix devenu caduc rendait None sans un mot : la connexion
+        # partait alors SANS ENT, et l'utilisateur d'un établissement protégé
+        # par EduConnect recevait un « KeyError: 'dataSec' » venu des entrailles
+        # de la bibliothèque, sans rien qui désigne son réglage.
+        ClassEnt = ""
+        if Ent and Ent != "Inconnu":
             ClassEnt = class_for_name("pronotepy.ent", Ent)
-        else:
-            ClassEnt = ""
+            if ClassEnt is None:
+                try:
+                    import pronotepy.ent as _ent_mod
+
+                    connus = sorted(
+                        n for n in dir(_ent_mod)
+                        if not n.startswith("_") and callable(getattr(_ent_mod, n))
+                    )
+                except Exception:
+                    connus = []
+                logging.error(
+                    "L'ENT « %s » n'existe pas dans la version de pronotepy "
+                    "installée : il a été retiré ou renommé. Choisissez-en un "
+                    "autre dans la configuration de l'équipement. ENT reconnus : "
+                    "%s",
+                    Ent,
+                    ", ".join(connus) or "aucun",
+                )
+                sys.exit(ENT_INCONNU_EXIT_CODE)
 
         # Identification d'un compte parent
         if not Pronote_url.endswith("?login=true"):
@@ -571,6 +661,18 @@ try:
                 apikey=ApiKey,
             )
 
+        # Un refus d'identifiants ne lève pas : pronotepy rend un client dont
+        # logged_in vaut False. Sans ce garde, le script se terminait sur le code
+        # 0 — « réussi » pour ProJote.ajax.php — alors que rien n'avait été
+        # enregistré : l'interface annonçait une validation réussie, puis
+        # « Fichier token JSON introuvable » au premier accès.
+        if Account is None or not Account.logged_in:
+            logging.error(
+                "Pronote a refusé la connexion : identifiants, ENT/CAS ou URL "
+                "incorrects. Aucun compte n'a été enregistré."
+            )
+            sys.exit(IDENTIFIANTS_REFUSES_EXIT_CODE)
+
         if Account.logged_in:
             logging.info("LOG : Connecté à Pronote, demande du token QR")
             logging.info("Login : %s", Account.username)
@@ -579,9 +681,31 @@ try:
             logging.info("ENT : %s", Account.ent)
             logging.debug("Picture : %s", Account.info.profile_picture)
 
+            # ── Serveur de démonstration : pas d'échange contre un jeton ──────
+            # La démonstration n'en délivre aucun (cf. pronote_demo). Le compte
+            # est enregistré tel quel : le démon s'y reconnectera par
+            # identifiants à chaque cycle. Ces identifiants sont publics, ils
+            # ne valent que pour des données fictives.
+            if est_serveur_demo(Pronote_url):
+                logging.info(
+                    "Serveur de démonstration : compte enregistré sans jeton, "
+                    "la reconnexion se fera par identifiants."
+                )
+                writedataPronotepy(Account, DataDir, EqID)
+                sys.exit(0)
+
             # Demander deux QR codes depuis la session mot de passe (avant tout qrcode_login)
             # Ne pas logger les QR codes : ils contiennent des credentials temporaires
             Qrcode_data = Account.request_qr_code_data(Pin)
+            # Le serveur peut accepter l'appel et ne rien renvoyer. pronotepy ne
+            # s'en aperçoit qu'au moment de lire le jeton, et lève alors un
+            # « KeyError: 'login' » qui ne dit rien de la cause. On tranche ici,
+            # tant qu'on peut encore nommer le problème.
+            if is_missing_mobile_token(Qrcode_data):
+                raise NoMobileTokenError(
+                    "Le serveur Pronote a accepté la demande de jeton d'application "
+                    "mobile mais n'a renvoyé aucun jeton."
+                )
             Qrcode_data_backup = None
             try:
                 Qrcode_data_backup = Account.request_qr_code_data(Pin)
@@ -647,6 +771,36 @@ except Exception as e:
     if __name__ == "__main__":
         exc_name = type(e).__name__
         msg = str(e).lower()
+        # Code de sortie dédié (7) quand Pronote a suspendu l'adresse IP de la box
+        # (trop de connexions). Les identifiants, eux, sont valides : le PHP ouvre
+        # une fenêtre de pause au lieu d'inviter l'utilisateur à recommencer.
+        if is_ip_suspension_error(e):
+            logging.error(ip_suspension_reason(e))
+            print(f"LoginConnect.py :: {ip_suspension_reason(e)}", flush=True)
+            sys.exit(IP_SUSPENSION_EXIT_CODE)
+        # Serveur qui ne délivre pas de jeton d'application mobile. Les
+        # identifiants sont bons — la connexion a réussi juste avant — mais
+        # ProJote n'a rien à enregistrer, puisqu'il ne stocke jamais le mot de
+        # passe. Inviter à réessayer ne servirait à rien.
+        if isinstance(e, NoMobileTokenError) or (
+            exc_name == "KeyError" and msg.strip("'\"") in ("login", "jeton")
+        ):
+            logging.error(
+                "La connexion a réussi, mais le serveur Pronote n'a renvoyé aucun "
+                "jeton d'application mobile : il n'y a donc rien à enregistrer. "
+                "Vos identifiants ne sont pas en cause, inutile de les ressaisir."
+            )
+            sys.exit(NO_MOBILE_TOKEN_EXIT_CODE)
+        # Secret chiffré illisible (clé API du plugin changée depuis
+        # l'enregistrement). Ressaisir les identifiants rechiffre le secret ;
+        # réessayer tel quel échouera toujours.
+        if isinstance(e, DechiffrementImpossible):
+            logging.error(
+                "Le mot de passe enregistré n'a pas pu être déchiffré : il a été "
+                "chiffré avec une autre clé API que celle du plugin aujourd'hui. "
+                "Ressaisissez vos identifiants pour le réenregistrer."
+            )
+            sys.exit(DECHIFFREMENT_EXIT_CODE)
         # Page de connexion Pronote non reconnue par pronotepy — cf. QRConnect.py :
         # les serveurs PRONOTE 2026 ne publient plus Start({...}) dans l'attribut
         # « onload » du <body>, que pronotepy <= 2.14.6 lisait directement.

@@ -17,14 +17,49 @@
  *
  * Ce fichier reçoit un JSON structuré contenant :
  *  - CmdId             : ID de l'équipement Jeedom à mettre à jour
- *  - connection_status : 'connected', 'disconnected' ou 'error'
+ *  - connection_status : 'connected', 'disconnected', 'unreachable', 'error'
+ *                        ou 'ip_suspended'
+ *  - ip_suspended_until : fin de la fenêtre de pause (timestamp) si IP suspendue
  *  - ConnectionDate    : Date/heure de la dernière connexion réussie
  *  - Eleve             : Infos élève (Nom_Eleve, Nom_Classe, Etablissement)
  *  - Emploi_du_temps   : Emploi du temps du jour et du prochain jour
  *  - Notes, Devoirs, Absences, Retards, Punitions... : Données scolaires
  *  - Emploi_du_temps.edt_next_days : tableau compact [{cours,date,debut,fin,cancel}] pour J+1..J+4
  *  - Emploi_du_temps.edt_J{1..4}[_date|_debut|_fin|_cancel] : commandes Jeedom J+1 à J+4
+ *  - Evenements        : Observations, défauts de carnet, mesures conservatoires
+ *  - Collecte          : état de chaque onglet sur ce cycle — « frais » (relevé
+ *                        à l'instant), « garde » (sauté par cadence, valeur du
+ *                        relevé précédent), « repli » (échec, valeur précédente
+ *                        conservée), « coupe » (onglet non suivi), « echec »
+ *                        (échec sans valeur antérieure connue)
  *  - Token             : Token de reconnexion Pronote à sauvegarder
+ *
+ * RÈGLE À RESPECTER EN AJOUTANT UN ONGLET
+ * ---------------------------------------
+ * Depuis la v1.5.0, un onglet peut être ABSENT de la charge : coupé par
+ * l'utilisateur dans « Onglets suivis », ou en échec sans valeur antérieure
+ * connue. Le motif d'écriture est donc :
+ *
+ *     if (isset($result["Onglet"]["cle"]) && $eqLogic->getCmd(null, 'cle')) {
+ *         $eqLogic->checkAndUpdateCmd('cle', ...);      // donnée reçue
+ *     } elseif (isset($result["Onglet"])) {
+ *         $eqLogic->checkAndUpdateCmd('cle', "Pas de ... retourné");
+ *     }                                                  // onglet absent : on
+ *                                                        // ne touche à rien
+ *
+ * Le `elseif` est essentiel : un simple `else` écrirait « Pas de … retourné »
+ * par-dessus la valeur en place dès qu'un onglet manque, effaçant à l'écran une
+ * donnée parfaitement valide. Vingt-quatre commandes en ont souffert avant la
+ * v1.7.0.
+ *
+ * Même exigence pour le widget : `widget_json` est reconstruit ENTIÈREMENT à
+ * chaque appel, une clé manquante vide donc la section correspondante. C'est la
+ * raison pour laquelle le démon renvoie toujours la dernière valeur connue d'un
+ * onglet sauté, plutôt que de l'omettre. Pour le seul cas où il ne PEUT pas —
+ * un échec alors qu'il n'a rien en mémoire, après un redémarrage — la table
+ * `$champsParOnglet`, juste avant la sauvegarde de `widget_json`, reconduit ce
+ * que le widget affichait. Un onglet qui y est ajouté doit y figurer aussi,
+ * sans quoi il annoncera « 0 » dès qu'il sera illisible.
  *
  * Sécurité : la clé API Jeedom est vérifiée avant tout traitement.
  */
@@ -70,6 +105,41 @@ try {
     // ===== GESTION DU STATUT DE CONNEXION =====
     $connection_status = isset($result['connection_status']) ? $result['connection_status'] : 'unknown';
 
+    // ===== SUSPENSION TEMPORAIRE DE L'ADRESSE IP =====
+    // Pronote a suspendu l'IP de la box (trop de connexions). Le démon a ouvert une
+    // fenêtre de pause et nous transmet son échéance : on l'enregistre côté Jeedom
+    // pour que le cron et le bouton « Rafraîchir » se taisent eux aussi, et on
+    // prévient l'utilisateur dans le centre de messages.
+    if ($connection_status === 'ip_suspended') {
+        $until = isset($result['ip_suspended_until']) ? (int) $result['ip_suspended_until'] : 0;
+        $until = ProJote::declareIpSuspension($until, $eqLogic->getHumanName());
+
+        if ($eqLogic->getCmd(null, 'Statut_Connexion')) {
+            $eqLogic->checkAndUpdateCmd('Statut_Connexion', 'IP suspendue — reprise à ' . date('H:i', $until));
+        }
+
+        // Fin du traitement - données non traitées
+        die();
+    }
+
+    // ===== PRONOTE OU L'ENT NE RÉPOND PAS =====
+    // Un serveur injoignable n'est pas un jeton refusé : il n'y a rien à rescanner,
+    // et le relevé suivant se reconnecte le plus souvent tout seul. On met donc le
+    // statut à jour — le widget doit dire qu'il montre des données figées — mais on
+    // n'alimente le centre de messages qu'au bout de plusieurs relevés consécutifs.
+    if ($connection_status === 'unreachable') {
+        $error_message = isset($result['error']) ? $result['error'] : __('Pronote injoignable', __FILE__);
+
+        if ($eqLogic->getCmd(null, 'Statut_Connexion')) {
+            $eqLogic->checkAndUpdateCmd('Statut_Connexion', __('Pronote injoignable', __FILE__));
+        }
+
+        ProJote::declareUnreachable($eqLogic, $error_message);
+
+        // Fin du traitement - données non traitées
+        die();
+    }
+
     if ($connection_status === 'disconnected' || $connection_status === 'error') {
         $error_message = isset($result['error']) ? $result['error'] : 'Raison non spécifiée';
 
@@ -83,7 +153,7 @@ try {
 
         // Log le statut avec différenciation claire
         if ($connection_status === 'disconnected') {
-            log::add('ProJote', 'warning', '[SESSION EXPIRÉE] ' . $eqLogic->getHumanName() . ' - ' . $error_message);
+            log::add('ProJote', 'warning', '[CONNEXION REFUSÉE] ' . $eqLogic->getHumanName() . ' - ' . $error_message);
         } else {
             log::add('ProJote', 'error', '[CONNEXION ÉCHOUÉE] ' . $eqLogic->getHumanName() . ' - ' . $error_message);
         }
@@ -91,9 +161,12 @@ try {
         // Ajoute un message au centre de messages Jeedom
         // Signature: message::add($_type, $_message, $_action='', $_logicalId='')
         if ($connection_status === 'disconnected') {
+            // Le texte vient du démon : lui seul sait ce que Pronote a répondu.
+            // Un message figé « Session expirée — rescannez le QR code » affirmait
+            // une cause unique là où le serveur n'en donne aucune.
             message::add(
                 'ProJote',
-                '[' . $eqLogic->getHumanName() . '] Session expirée — Veuillez rescanner le QR code ou re-valider les identifiants.'
+                '[' . $eqLogic->getHumanName() . '] ' . $error_message
             );
         } else {
             message::add(
@@ -114,8 +187,16 @@ try {
     }
 
     // Cycle connecté : on rafraîchit la cmd "Statut_Connexion" en positif.
-    if ($connection_status === 'connected' && $eqLogic->getCmd(null, 'Statut_Connexion')) {
-        $eqLogic->checkAndUpdateCmd('Statut_Connexion', 'Connecté');
+    if ($connection_status === 'connected') {
+        // Pronote répond de nouveau : on referme une éventuelle fenêtre de pause
+        // et on retire le message d'alerte du centre de messages.
+        ProJote::clearIpSuspension();
+        // Idem pour un incident « injoignable » en cours : le compteur de relevés
+        // sans réponse repart de zéro et le message est retiré.
+        ProJote::clearUnreachable($eqLogic);
+        if ($eqLogic->getCmd(null, 'Statut_Connexion')) {
+            $eqLogic->checkAndUpdateCmd('Statut_Connexion', 'Connecté');
+        }
     }
 
     // Vérifie si des informations d'élève sont présentes
@@ -146,10 +227,21 @@ try {
     // Résolution de la photo selon la préférence photo_source de l'équipement.
     // Valeurs : 'none' (initiales, défaut) | 'pronote' | 'manual' | 'auto' (Pronote puis manuelle)
     $manualPhotoFile = realpath(dirname(__FILE__) . '/../../data') . DIRECTORY_SEPARATOR . $eqLogic->getId() . DIRECTORY_SEPARATOR . 'profile_picture_manual.jpg';
-    $manualPhotoUrl  = '/plugins/ProJote/data/' . $eqLogic->getId() . '/profile_picture_manual.jpg';
-    $pronotePhotoUrl = !empty($result['Local_Picture']) ? $result['Local_Picture'] : null;
+    // Les photos ne sont plus servies depuis data/ : ce dossier est fermé, et
+    // la photo d'un enfant ne doit pas être joignable par qui connaît l'URL.
+    // fichier.php vérifie la session Jeedom avant de la lire.
+    $manualPhotoUrl  = '/plugins/ProJote/core/php/fichier.php?id=' . $eqLogic->getId() . '&photo=manual';
+    $pronotePhotoUrl = !empty($result['Local_Picture'])
+        ? '/plugins/ProJote/core/php/fichier.php?id=' . $eqLogic->getId() . '&photo=pronote'
+        : null;
     $manualExists    = file_exists($manualPhotoFile);
-    switch ($eqLogic->getConfiguration('photo_source', 'none')) {
+    // Défaut « auto » et non « none » : ce réglage a été introduit quand la photo
+    // Pronote n'arrivait jamais, et masquer une image absente ne coûtait rien.
+    // Depuis qu'elle remonte, ce défaut cachait une photo tout juste téléchargée
+    // sans que rien ne l'explique. « auto » prend la photo Pronote et retombe
+    // sur la photo manuelle à défaut ; « none » reste disponible pour qui
+    // préfère les initiales.
+    switch ($eqLogic->getConfiguration('photo_source', 'auto')) {
         case 'pronote':
             $resolvedPhoto = $pronotePhotoUrl ?? '';
             break;
@@ -196,7 +288,7 @@ try {
     // Met à jour le lien Ical
     if (isset($result['Ical']) && $eqLogic->getCmd(null, 'URL_Ical')) {
         $eqLogic->checkAndUpdateCmd('URL_Ical', $result['Ical']);
-    } else {
+    } elseif (isset($result["Ical"])) {
         $resultIcal = "Pas d'URL retournée";
         $eqLogic->checkAndUpdateCmd('URL_Ical', "Pas d'URL retournée");
     }
@@ -204,32 +296,35 @@ try {
     // Met à jour les horaires de l'emploi du temps
     if (isset($result['Emploi_du_temps']['edt_aujourdhui_debut']) && $eqLogic->getCmd(null, 'edt_aujourdhui_debut')) {
         $eqLogic->checkAndUpdateCmd('edt_aujourdhui_debut', $result['Emploi_du_temps']['edt_aujourdhui_debut']);
-    } else {
+    } elseif (isset($result["Emploi_du_temps"])) {
         $eqLogic->checkAndUpdateCmd('edt_aujourdhui_debut', "Pas de cours aujourd'hui retourné");
     }
     if (isset($result['Emploi_du_temps']['edt_aujourdhui_fin']) && $eqLogic->getCmd(null, 'edt_aujourdhui_fin')) {
         $eqLogic->checkAndUpdateCmd('edt_aujourdhui_fin', $result['Emploi_du_temps']['edt_aujourdhui_fin']);
-    } else {
+    } elseif (isset($result["Emploi_du_temps"])) {
         $eqLogic->checkAndUpdateCmd('edt_aujourdhui_fin', "Pas de cours aujourd'hui retourné");
     }
-    if (isset($result['Emploi_du_temps']['edt_aujourdhui_cancel']) && $eqLogic->getCmd(null, 'edt_aujourdhui_cancel ')) {
+    // Espace parasite corrigé dans 'edt_aujourdhui_cancel' : getCmd() compare le
+    // logicalId à l'identique, la condition était donc toujours fausse et la
+    // branche else écrivait « 0 » quel que soit le nombre réel d'annulations.
+    if (isset($result['Emploi_du_temps']['edt_aujourdhui_cancel']) && $eqLogic->getCmd(null, 'edt_aujourdhui_cancel')) {
         $eqLogic->checkAndUpdateCmd('edt_aujourdhui_cancel', $result['Emploi_du_temps']['edt_aujourdhui_cancel']);
     } else {
         $eqLogic->checkAndUpdateCmd('edt_aujourdhui_cancel', "0");
     }
     if (isset($result['Emploi_du_temps']['edt_prochainjour_debut']) && $eqLogic->getCmd(null, 'edt_prochainjour_debut')) {
         $eqLogic->checkAndUpdateCmd('edt_prochainjour_debut', $result['Emploi_du_temps']['edt_prochainjour_debut']);
-    } else {
+    } elseif (isset($result["Emploi_du_temps"])) {
         $eqLogic->checkAndUpdateCmd('edt_prochainjour_debut', "Pas de cours suivant retourné");
     }
     if (isset($result['Emploi_du_temps']['edt_prochainjour_fin']) && $eqLogic->getCmd(null, 'edt_prochainjour_fin')) {
         $eqLogic->checkAndUpdateCmd('edt_prochainjour_fin', $result['Emploi_du_temps']['edt_prochainjour_fin']);
-    } else {
+    } elseif (isset($result["Emploi_du_temps"])) {
         $eqLogic->checkAndUpdateCmd('edt_prochainjour_fin', "Pas de cours aujourd'hui retourné");
     }
     if (isset($result['Emploi_du_temps']['edt_prochainjour_cancel']) && $eqLogic->getCmd(null, 'edt_prochainjour_cancel')) {
         $eqLogic->checkAndUpdateCmd('edt_prochainjour_cancel', $result['Emploi_du_temps']['edt_prochainjour_cancel']);
-    } else {
+    } elseif (isset($result["Emploi_du_temps"])) {
         $eqLogic->checkAndUpdateCmd('edt_prochainjour_cancel', "Pas de cours annulé pour le prochain jour");
     }
     // Mise à jour des commandes J+1 à J+4
@@ -247,12 +342,12 @@ try {
     }
     if (isset($result['Emploi_du_temps']['edt_prochainjour_date']) && $eqLogic->getCmd(null, 'edt_prochainjour_date')) {
         $eqLogic->checkAndUpdateCmd('edt_prochainjour_date', $result['Emploi_du_temps']['edt_prochainjour_date']);
-    } else {
+    } elseif (isset($result["Emploi_du_temps"])) {
         $eqLogic->checkAndUpdateCmd('edt_prochainjour_date', "Pas de date pour le prochain jour");
     }
     if (isset($result['Emploi_du_temps']['edt_Cours_canceled']) && $eqLogic->getCmd(null, 'edt_Cours_canceled')) {
         $eqLogic->checkAndUpdateCmd('edt_Cours_canceled', $result['Emploi_du_temps']['edt_Cours_canceled']);
-    } else {
+    } elseif (isset($result["Emploi_du_temps"])) {
         $eqLogic->checkAndUpdateCmd('edt_Cours_canceled', "Pas de cours annulé retourné");
     }
 
@@ -261,15 +356,68 @@ try {
     if (isset($result["Notes"]["note"]) && $eqLogic->getCmd(null, 'note')) {
         log::add('ProJote', 'debug', 'Champ reçu : note - Valeur reçue : ' . json_encode($result["Notes"]["note"]));
         $eqLogic->checkAndUpdateCmd('note', json_encode($result["Notes"]["note"]));
-    } else {
+    } elseif (isset($result["Notes"])) {
         $eqLogic->checkAndUpdateCmd('note', "Pas de notes retournées");
     }
 
     if (isset($result["Notes"]["derniere_note"]) && $eqLogic->getCmd(null, 'derniere_note')) {
         log::add('ProJote', 'debug', 'Champ reçu : derniere_note - Valeur reçue : ' . json_encode($result["Notes"]["derniere_note"]));
         $eqLogic->checkAndUpdateCmd('derniere_note', json_encode($result["Notes"]["derniere_note"]));
-    } else {
+    } elseif (isset($result["Notes"])) {
         $eqLogic->checkAndUpdateCmd('derniere_note', "Pas de dernière note retournée");
+    }
+
+    // ── Bascule d'année scolaire : remise à zéro des notes ────────────────
+    // Le démon n'émet les champs dérivés des notes que lorsqu'il y a des notes,
+    // et les blocs ci-dessous n'écrivent que sur valeur reçue : ce garde-fou
+    // protège d'un effacement sur incident passager, mais il fait aussi
+    // survivre la moyenne de juin pendant toute la rentrée suivante.
+    //
+    // Une valeur collectée AVANT le début de l'année scolaire en cours
+    // appartient forcément à l'année précédente : on la remet à zéro. Tant que
+    // des notes existent, la valeur est rafraîchie et sa date de collecte reste
+    // dans l'année courante — la remise à zéro ne peut donc pas se déclencher
+    // sur un simple échec de collecte, ni s'appliquer deux fois.
+    $notesCmds = array(
+        'note',
+        'derniere_note',
+        'nouvelle_note',
+        'moyenne_generale',
+        'matiere_en_baisse',
+    );
+    $anneeDebut = isset($result['Periodes']['annee_debut']) ? $result['Periodes']['annee_debut'] : '';
+    if ($anneeDebut !== '') {
+        $debutAnnee = DateTime::createFromFormat('d/m/Y', $anneeDebut);
+        if ($debutAnnee instanceof DateTime) {
+            $debutAnnee->setTime(0, 0, 0);
+            foreach ($notesCmds as $logicalId) {
+                $cmd = $eqLogic->getCmd(null, $logicalId);
+                if (!is_object($cmd)) {
+                    continue;
+                }
+                $valeur   = (string) $cmd->execCmd();
+                $collecte = (string) $cmd->getCollectDate();
+                if ($valeur === '' || $collecte === '') {
+                    continue;
+                }
+                if (strtotime($collecte) >= $debutAnnee->getTimestamp()) {
+                    continue;
+                }
+                log::add('ProJote', 'info', 'Nouvelle année scolaire (débutée le ' . $anneeDebut . ') : remise à zéro de ' . $logicalId . ', dont la valeur datait du ' . $collecte . '.');
+                if ($cmd->getIsHistorized() == 1) {
+                    // checkAndUpdateCmd historiserait la valeur vide, que Jeedom
+                    // ramène à 0 sur une commande numérique : un faux point à
+                    // zéro apparaîtrait dans la courbe des moyennes. On efface
+                    // donc la valeur affichée sans produire d'événement, et
+                    // l'historique de l'an dernier reste intact.
+                    $cmd->setCache('value', '');
+                    $cmd->setCache('collectDate', '');
+                    $cmd->setCache('valueDate', '');
+                } else {
+                    $eqLogic->checkAndUpdateCmd($logicalId, '');
+                }
+            }
+        }
     }
 
     // Moyenne générale (numérique, historisée) — n'écrit que si une valeur exploitable est calculée (F3, v1.1.0)
@@ -288,21 +436,21 @@ try {
     if (isset($result["Retards"]["retard"]) && $eqLogic->getCmd(null, 'retard')) {
         log::add('ProJote', 'debug', 'Champ reçu : retard - Valeur reçue : ' . json_encode($result["Retards"]["retard"]));
         $eqLogic->checkAndUpdateCmd('retard', json_encode($result["Retards"]["retard"]));
-    } else {
+    } elseif (isset($result["Retards"])) {
         $eqLogic->checkAndUpdateCmd('retard', "Pas de retard retourné");
     }
 
     if (isset($result["Retards"]["dernier_retard"]) && $eqLogic->getCmd(null, 'dernier_retard')) {
         log::add('ProJote', 'debug', 'Champ reçu : dernier_retard - Valeur reçue : ' . json_encode($result["Retards"]["dernier_retard"]));
         $eqLogic->checkAndUpdateCmd('dernier_retard', json_encode($result["Retards"]["dernier_retard"]));
-    } else {
+    } elseif (isset($result["Retards"])) {
         $eqLogic->checkAndUpdateCmd('dernier_retard', "Pas de dernier retard retourné");
     }
 
     if (isset($result["Retards"]["nb_retard"]) && $eqLogic->getCmd(null, 'Nb_retard')) {
         log::add('ProJote', 'debug', 'Champ reçu : Nb_retard - Valeur reçue : ' . $result["Retards"]["nb_retard"]);
         $eqLogic->checkAndUpdateCmd('Nb_retard', $result["Retards"]["nb_retard"]);
-    } else {
+    } elseif (isset($result["Retards"])) {
         $eqLogic->checkAndUpdateCmd('Nb_retard', "Pas de nombre de retard retourné");
     }
 
@@ -310,29 +458,50 @@ try {
     if (isset($result["Punitions"]["punition"]) && $eqLogic->getCmd(null, 'punition')) {
         log::add('ProJote', 'debug', 'Champ reçu : punition - Valeur reçue : ' . json_encode($result["Punitions"]["punition"]));
         $eqLogic->checkAndUpdateCmd('punition', json_encode($result["Punitions"]["punition"]));
-    } else {
+    } elseif (isset($result["Punitions"])) {
         $eqLogic->checkAndUpdateCmd('punition', "Pas de punition retournée");
     }
 
     if (isset($result["Punitions"]["derniere_punition"]) && $eqLogic->getCmd(null, 'derniere_punition')) {
         log::add('ProJote', 'debug', 'Champ reçu : derniere_punition - Valeur reçue : ' . json_encode($result["Punitions"]["derniere_punition"]));
         $eqLogic->checkAndUpdateCmd('derniere_punition', json_encode($result["Punitions"]["derniere_punition"]));
-    } else {
+    } elseif (isset($result["Punitions"])) {
         $eqLogic->checkAndUpdateCmd('derniere_punition', "Pas de dernière punition retournée");
+    }
+
+    // Évènements de vie scolaire : observations, défauts de carnet, mesures
+    // conservatoires. Ils arrivent dans la même réponse PagePresence que les
+    // punitions, sous des codes « G » que pronotepy ne modélise pas — ils
+    // n'atteignaient donc jamais Jeedom, alors que l'application PRONOTE les
+    // affiche au Carnet.
+    if (isset($result["Evenements"]["evenement"]) && $eqLogic->getCmd(null, 'evenement')) {
+        $eqLogic->checkAndUpdateCmd('evenement', json_encode($result["Evenements"]["evenement"]));
+    } elseif (isset($result["Evenements"])) {
+        $eqLogic->checkAndUpdateCmd('evenement', "Pas d'évènement retourné");
+    }
+
+    if (isset($result["Evenements"]["dernier_evenement"]) && $eqLogic->getCmd(null, 'dernier_evenement')) {
+        $eqLogic->checkAndUpdateCmd('dernier_evenement', json_encode($result["Evenements"]["dernier_evenement"]));
+    } elseif (isset($result["Evenements"])) {
+        $eqLogic->checkAndUpdateCmd('dernier_evenement', "Pas de dernier évènement retourné");
+    }
+
+    if (isset($result["Evenements"]["Nb_Evenements"]) && $eqLogic->getCmd(null, 'Nb_Evenements')) {
+        $eqLogic->checkAndUpdateCmd('Nb_Evenements', $result["Evenements"]["Nb_Evenements"]);
     }
 
     // Vérifie les entrées des Notifications (tableaux "Notification" et "dernier_Notification")
     if (isset($result["Notifications"]["Notification"]) && $eqLogic->getCmd(null, 'notifications')) {
         log::add('ProJote', 'debug', 'Champ reçu : notifications - Valeur reçue : ' . json_encode($result["Notifications"]["Notification"]));
         $eqLogic->checkAndUpdateCmd('notifications', json_encode($result["Notifications"]["Notification"]));
-    } else {
+    } elseif (isset($result["Notifications"])) {
         $eqLogic->checkAndUpdateCmd('notifications', "Pas de notification retournée");
     }
 
     if (isset($result["Notifications"]["dernier_Notification"]) && $eqLogic->getCmd(null, 'derniere_notification')) {
         log::add('ProJote', 'debug', 'Champ reçu : derniere_notification - Valeur reçue : ' . json_encode($result["Notifications"]["dernier_Notification"]));
         $eqLogic->checkAndUpdateCmd('derniere_notification', json_encode($result["Notifications"]["dernier_Notification"]));
-    } else {
+    } elseif (isset($result["Notifications"])) {
         $eqLogic->checkAndUpdateCmd('derniere_notification', "Pas de dernière notification retournée");
     }
 
@@ -340,6 +509,10 @@ try {
     if (is_array($result["Devoirs"])) {
         // Parcourt toutes les clés possibles
         foreach ($result["Devoirs"] as $key => $value) {
+            // Liste traitée plus bas (encodée en JSON)
+            if ($key === 'contenu_cours') {
+                continue;
+            }
             // Vérifie si la clé existe et met à jour la commande correspondante
             if (isset($value) && $eqLogic->getCmd(null, $key)) {
                 log::add('ProJote', 'debug', 'Champ reçu : ' . $key . ' - Valeur reçue : ' . print_r($value, true));
@@ -386,7 +559,7 @@ try {
     if (isset($result["Competences"]) && $eqLogic->getCmd(null, 'competences')) {
         log::add('ProJote', 'debug', 'Champ reçu : notifications - Valeur reçue : ' . json_encode($result["Competences"]));
         $eqLogic->checkAndUpdateCmd('competences', json_encode($result["Competences"]));
-    } else {
+    } elseif (isset($result["Competences"])) {
         $eqLogic->checkAndUpdateCmd('competences', "Pas de compétences retournée");
     }
     // ── SAUVEGARDE DU TOKEN DE RECONNEXION ──────────────────────────────────
@@ -413,41 +586,46 @@ try {
     if (isset($result['Emploi_du_temps']['edt_aujourdhui']) && $eqLogic->getCmd(null, 'edt_aujourdhui')) {
         log::add('ProJote', 'debug', 'Champ reçu : edt_aujourdhui - Valeur reçue : ' . json_encode($result['Emploi_du_temps']['edt_aujourdhui'],));
         $eqLogic->checkAndUpdateCmd('edt_aujourdhui', json_encode($result['Emploi_du_temps']['edt_aujourdhui'],));
-    } else {
+    } elseif (isset($result["Emploi_du_temps"])) {
         $eqLogic->checkAndUpdateCmd('edt_aujourdhui', "Pas d'emploi du temps retourné");
     }
     if (isset($result['Emploi_du_temps']['edt_prochainjour']) && $eqLogic->getCmd(null, 'edt_prochainjour')) {
         log::add('ProJote', 'debug', 'Champ reçu : edt_prochainjour - Valeur reçue : ' . json_encode($result['Emploi_du_temps']['edt_prochainjour'],));
         $eqLogic->checkAndUpdateCmd('edt_prochainjour', json_encode($result['Emploi_du_temps']['edt_prochainjour'],));
-    } else {
+    } elseif (isset($result["Emploi_du_temps"])) {
         $eqLogic->checkAndUpdateCmd('edt_prochainjour', "Pas d'emploi du temps retourné");
     }
     // Je recherche devoir
     if (isset($result['Devoirs']['devoir']) && $eqLogic->getCmd(null, 'devoir')) {
         log::add('ProJote', 'debug', 'Champ reçu : devoirs - Valeur reçue : ' . json_encode($result['Devoirs']['devoir'], JSON_PRETTY_PRINT));
         $eqLogic->checkAndUpdateCmd('devoir', json_encode($result['Devoirs']['devoir'],));
-    } else {
+    } elseif (isset($result["Devoirs"])) {
         $eqLogic->checkAndUpdateCmd('devoir', "Pas de devoirs retourné");
     }
     // Je recherche devoir_Demain
     if (isset($result['Devoirs']['devoir_Demain']) && $eqLogic->getCmd(null, 'devoir_Demain')) {
         log::add('ProJote', 'debug', 'Champ reçu : devoirs - Valeur reçue : ' . json_encode($result['Devoirs']['devoir_Demain'], JSON_PRETTY_PRINT));
         $eqLogic->checkAndUpdateCmd('devoir_Demain', json_encode($result['Devoirs']['devoir_Demain'],));
-    } else {
+    } elseif (isset($result["Devoirs"])) {
         $eqLogic->checkAndUpdateCmd('devoir_Demain', "Pas de devoir pour demain retourné");
+    }
+    // Contenu des séances (cahier de textes) — seulement si l'onglet Devoirs a été relevé
+    if (isset($result['Devoirs']['contenu_cours']) && is_array($result['Devoirs']['contenu_cours'])
+        && $eqLogic->getCmd(null, 'contenu_cours')) {
+        $eqLogic->checkAndUpdateCmd('contenu_cours', json_encode($result['Devoirs']['contenu_cours']));
     }
     // Je recherche les absences
     if (isset($result['Absences']['absence']) && $eqLogic->getCmd(null, 'absence')) {
         log::add('ProJote', 'debug', 'Champ reçu : absence - Valeur reçue : ' . json_encode($result['Absences']['absence'],));
         $eqLogic->checkAndUpdateCmd('absence', json_encode($result['Absences']['absence'],));
-    } else {
+    } elseif (isset($result["Absences"])) {
         $eqLogic->checkAndUpdateCmd('absence', "Pas d'absence retourné");
     }
     // Je recherche la derniére absence
     if (isset($result['Absences']['derniere_absence']) && $eqLogic->getCmd(null, 'derniere_absence')) {
         log::add('ProJote', 'debug', 'Champ reçu : derniere_absence - Valeur reçue : ' . json_encode($result['Absences']['derniere_absence'],));
         $eqLogic->checkAndUpdateCmd('derniere_absence', json_encode($result['Absences']['derniere_absence'],));
-    } else {
+    } elseif (isset($result["Absences"])) {
         $eqLogic->checkAndUpdateCmd('derniere_absence', "Pas de dernière absence retournée");
     }
 
@@ -472,17 +650,30 @@ try {
     // ── Centre d'alertes (F4, v1.1.0) ──────────────────────────────────────────
     // Génère des événements ProJote en comparant les compteurs courants à ceux du
     // cycle précédent (mémorisés en configuration eqLogic = BDD Jeedom). FIFO de 50.
+    $prevCounters = json_decode($eqLogic->getConfiguration('projote_counters_prev', '{}'), true);
+    if (!is_array($prevCounters)) $prevCounters = array();
+
+    // Un onglet peut être ABSENT de la charge : coupé par l'utilisateur, ou en
+    // échec sans valeur antérieure connue côté démon (cf. l'en-tête). Le lire
+    // comme un 0 aurait deux effets, tous deux faux : le compteur du cycle
+    // suivant repasserait « au-dessus » du précédent et déclencherait une
+    // « Nouvelle absence » qui n'a pas eu lieu ; et l'historique d'alertes
+    // retiendrait un retour à zéro que Pronote n'a jamais annoncé. On reconduit
+    // donc simplement la valeur du cycle précédent.
+    $compteurConserve = function ($onglet, $cle, $prev, $defaut) use ($result, $prevCounters) {
+        if (isset($result[$onglet][$cle])) return $result[$onglet][$cle];
+        if (array_key_exists($prev, $prevCounters)) return $prevCounters[$prev];
+        return $defaut;
+    };
     $newCounters = array(
-        'absences'  => (int)(isset($result['Absences']['nb_absences']) ? $result['Absences']['nb_absences'] : 0),
-        'retards'   => (int)(isset($result['Retards']['nb_retard']) ? $result['Retards']['nb_retard'] : 0),
-        'punitions' => (int)(isset($result['Punitions']['Nb_Punitions']) ? $result['Punitions']['Nb_Punitions'] : 0),
-        'msg_nl'    => (int)(isset($result['Messages']['Nb_messages_non_lus']) ? $result['Messages']['Nb_messages_non_lus'] : 0),
+        'absences'  => (int)$compteurConserve('Absences', 'nb_absences', 'absences', 0),
+        'retards'   => (int)$compteurConserve('Retards', 'nb_retard', 'retards', 0),
+        'punitions' => (int)$compteurConserve('Punitions', 'Nb_Punitions', 'punitions', 0),
+        'msg_nl'    => (int)$compteurConserve('Messages', 'Nb_messages_non_lus', 'msg_nl', 0),
         'ds'        => (string)(isset($result['Devoirs']['prochain_DS_matiere']) ? $result['Devoirs']['prochain_DS_matiere'] : '')
                      . '|' . (string)(isset($result['Devoirs']['prochain_DS_date']) ? $result['Devoirs']['prochain_DS_date'] : ''),
         'meb'       => (string)(isset($result['Notes']['matiere_en_baisse']) ? $result['Notes']['matiere_en_baisse'] : ''),
     );
-    $prevCounters = json_decode($eqLogic->getConfiguration('projote_counters_prev', '{}'), true);
-    if (!is_array($prevCounters)) $prevCounters = array();
     $events = json_decode($eqLogic->getConfiguration('projote_events', '[]'), true);
     if (!is_array($events)) $events = array();
 
@@ -538,7 +729,11 @@ try {
         'etablissement'         => isset($result['Eleve']['Etablissement'])                    ? $result['Eleve']['Etablissement']                    : '',
         'notes'                 => isset($result['Notes']['note'])                            ? $result['Notes']['note']                            : array(),
         'moyennes_periodes'     => isset($result['Notes']['moyennes_periodes'])               ? $result['Notes']['moyennes_periodes']               : array(),
-        'competences'           => isset($result['Competences']['evaluations'])               ? $result['Competences']['evaluations']               : array(),
+        // `evaluations()` renvoie directement la LISTE des évaluations, pas un
+        // dict qui la contiendrait : $result['Competences']['evaluations']
+        // n'était jamais défini et l'onglet Compétences du widget restait vide
+        // en permanence, alors que la commande `competences` était bien alimentée.
+        'competences'           => isset($result['Competences']) && is_array($result['Competences']) ? $result['Competences'] : array(),
         'edt_aujourdhui'        => isset($result['Emploi_du_temps']['edt_aujourdhui'])        ? $result['Emploi_du_temps']['edt_aujourdhui']        : array(),
         'edt_prochainjour'      => isset($result['Emploi_du_temps']['edt_prochainjour'])      ? $result['Emploi_du_temps']['edt_prochainjour']      : array(),
         'edt_prochainjour_date' => isset($result['Emploi_du_temps']['edt_prochainjour_date']) ? $result['Emploi_du_temps']['edt_prochainjour_date'] : '',
@@ -550,13 +745,20 @@ try {
         'absences'              => isset($result['Absences']['absence'])                      ? $result['Absences']['absence']                      : array(),
         'retards'               => isset($result['Retards']['retard'])                        ? $result['Retards']['retard']                        : array(),
         'punitions'             => isset($result['Punitions']['punition'])                    ? $result['Punitions']['punition']                    : array(),
+        'evenements'            => isset($result['Evenements']['evenement'])                  ? $result['Evenements']['evenement']                  : array(),
+        'nb_evenements'         => isset($result['Evenements']['Nb_Evenements'])               ? $result['Evenements']['Nb_Evenements']               : 0,
         'devoirs'               => isset($result['Devoirs']['devoir'])                        ? $result['Devoirs']['devoir']                        : array(),
         'devoirs_demain'        => isset($result['Devoirs']['devoir_Demain'])                 ? $result['Devoirs']['devoir_Demain']                 : array(),
+        'contenus_cours'        => isset($result['Devoirs']['contenu_cours'])                 ? $result['Devoirs']['contenu_cours']                 : array(),
         'nb_devoirs_f'          => isset($result['Devoirs']['Nb_devoir_F'])                   ? $result['Devoirs']['Nb_devoir_F']                   : 0,
         'edt_next_days'         => isset($result['Emploi_du_temps']['edt_next_days'])          ? $result['Emploi_du_temps']['edt_next_days']          : array(),
         'photo'                 => $resolvedPhoto,
         'pronote_photo'         => $pronotePhotoUrl ?? '',
         'moyenne_generale'         => isset($result['Notes']['moyenne_generale'])         ? $result['Notes']['moyenne_generale']         : '',
+        // Nom de la période en cours : sans lui, le widget ne peut que deviner
+        // laquelle des moyennes par période afficher, et prenait la dernière —
+        // souvent « Hors période », un fourre-tout sans rapport.
+        'periode_courante'         => isset($result['Periodes']['periode_courante'])      ? $result['Periodes']['periode_courante']      : '',
         'matiere_en_baisse'        => isset($result['Notes']['matiere_en_baisse'])        ? $result['Notes']['matiere_en_baisse']        : '',
         'matiere_en_baisse_detail' => isset($result['Notes']['matiere_en_baisse_detail']) ? $result['Notes']['matiere_en_baisse_detail'] : array(),
         'notifications'            => isset($result['Notifications']['Notification'])      ? $result['Notifications']['Notification']      : array(),
@@ -576,6 +778,39 @@ try {
         'URL_Ical'                 => isset($result['Ical'])                                ? $result['Ical']                                : '',
         'last_update'           => date('c'),
     );
+
+    // widget_json est reconstruit ENTIÈREMENT ci-dessus : un onglet absent de la
+    // charge y vaut donc 0 ou liste vide, et le widget affiche « 0 absence » là
+    // où le plugin n'a simplement rien pu lire. C'est le pire des silences pour
+    // un parent qui suit la vie scolaire. On reprend donc, onglet par onglet, ce
+    // que le widget montrait au cycle précédent.
+    //
+    // Le démon ne laisse un onglet absent que lorsqu'il n'a AUCUNE valeur
+    // antérieure en mémoire (statut « echec » ; sinon il renvoie lui-même le
+    // dernier relevé, statut « repli »). Le cas se produit surtout au premier
+    // cycle qui suit un redémarrage du démon — mémoire vide — alors que le
+    // widget, lui, a gardé le dernier état en base.
+    $widgetPrecedent = json_decode($eqLogic->getConfiguration('widget_json', '{}'), true);
+    if (!is_array($widgetPrecedent)) $widgetPrecedent = array();
+    $champsParOnglet = array(
+        'Absences'        => array('nb_absences', 'absences'),
+        'Retards'         => array('nb_retards', 'retards'),
+        'Punitions'       => array('nb_punitions', 'punitions'),
+        'Evenements'      => array('nb_evenements', 'evenements'),
+        'Notes'           => array('notes', 'moyennes_periodes', 'moyenne_generale'),
+        'Devoirs'         => array('devoirs', 'devoirs_demain', 'nb_devoirs_f', 'nb_devoirs_nf', 'contenus_cours'),
+        'Competences'     => array('competences'),
+        'Messages'        => array('Nb_messages', 'Nb_messages_non_lus'),
+    );
+    foreach ($champsParOnglet as $onglet => $champs) {
+        if (isset($result[$onglet])) continue;
+        foreach ($champs as $champ) {
+            if (array_key_exists($champ, $widgetPrecedent)) {
+                $widget_data[$champ] = $widgetPrecedent[$champ];
+            }
+        }
+    }
+
     $eqLogic->setConfiguration('widget_json', json_encode($widget_data));
     log::add('ProJote', 'debug', 'widget_json sauvegardé en configuration pour : ' . $eqLogic->getHumanName());
 

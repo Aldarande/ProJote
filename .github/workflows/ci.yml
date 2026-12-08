@@ -16,12 +16,31 @@ jobs:
         with:
           python-version: "3.11"
       - name: Installer ruff
+        # Volontairement non épinglé : le jeu de règles est déclaré dans
+        # ruff.toml, donc une nouvelle version de ruff ne peut plus élargir le
+        # lint toute seule — ce qui faisait échouer ce job à chaque poussée
+        # depuis la sortie de ruff 0.16.
         run: pip install ruff
       - name: Erreurs critiques (tout le dépôt)
         # E9 = syntaxe ; F63/F7/F82 = noms indéfinis, comparaisons douteuses…
         run: ruff check . --select E9,F63,F7,F82
       - name: Lint complet (tests/)
         run: ruff check tests/
+
+  fuites:
+    name: Données personnelles
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Contrôle de fuite sur tout le contenu suivi
+        # Le crochet pre-push local peut être contourné (--no-verify) ou
+        # absent d'un autre clone : ce job est le filet, côté serveur.
+        # Il n'a pas accès à .motifs-prives, qui reste local — il ne contrôle
+        # donc que les motifs génériques.
+        run: python outils/verifier_fuites.py --arbre
 
   lint-shell:
     name: Lint Shell (shellcheck)
@@ -31,7 +50,7 @@ jobs:
       - name: Installer shellcheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
       - name: shellcheck (erreurs bloquantes)
-        run: shellcheck --severity=error resources/post-install.sh
+        run: shellcheck --severity=error resources/post-install.sh outils/hooks/pre-push
       - name: shellcheck (warnings, non bloquant)
         run: shellcheck resources/post-install.sh || true
 
@@ -45,6 +64,11 @@ jobs:
           php-version: "8.1"
       - name: php -l sur les fichiers PHP
         run: find core -name '*.php' -print0 | xargs -0 -r -n1 php -l
+      - name: Essai de la temporisation « Pronote injoignable »
+        # Le job pytest n'a pas d'interpréteur PHP, celui-ci en a un : c'est
+        # donc ici que tourne le seul scénario PHP du dépôt. Le test pytest
+        # homonyme le relance sur les postes qui ont php.
+        run: php tests/php/essai_unreachable.php
 
   test:
     name: Tests unitaires (pytest)
@@ -52,7 +76,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.8", "3.11"]
+        # Les versions réellement rencontrées en production, et elles seules :
+        #   3.9  = Debian bullseye, encore majoritaire sur Raspberry Pi. C'est
+        #          la version qui a cassé l'installation en septembre 2026
+        #          (requests 2.33 exige 3.10), et elle n'était pas testée.
+        #   3.10 = Debian bookworm/Ubuntu 22.04, l'autre versant du marqueur
+        #          d'environnement de requirements.txt.
+        #   3.11 = Debian bookworm récent, Jeedom Smart/Luna à jour.
+        # 3.8 a été retirée : plus aucune image Jeedom supportée ne la fournit,
+        # et la tester donnait l'illusion de couvrir le bas de la fourchette.
+        python-version: ["3.9", "3.10", "3.11"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

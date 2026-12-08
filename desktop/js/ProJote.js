@@ -13,13 +13,53 @@
 * You should have received a copy of the GNU General Public License
 * along with Jeedom. If not, see <http://www.gnu.org/licenses/>.
 */
-/*********************************************************************
-* Affiche les informations du Token si le niveau de log du plugin est à debug
-*********************************************************************/
+/* ProJote.js — La page de configuration d'un équipement.
+ *
+ * Tout ce que l'utilisateur fait dans l'onglet ProJote de Jeedom passe par ici.
+ * Le fichier est chargé par desktop/php/ProJote.php et s'organise en cinq
+ * groupes :
+ *
+ *   1. Validation du compte
+ *      loadProJoteData(), changeEnfant(), waitForDataUpdate()
+ *      → appellent core/ajax/ProJote.ajax.php, qui lance à son tour les scripts
+ *        Python LoginConnect.py ou QRConnect.py.
+ *
+ *   2. QR Code
+ *      handleImage(), decodeQRFromImage(), parsePronoteQRPayload(),
+ *      askPinAndSend(), sendImageToServer()
+ *      → le QR est décodé DANS LE NAVIGATEUR (3rdparty/jsQR.js) ; seul le
+ *        contenu déchiffré part vers le serveur, jamais l'image.
+ *
+ *   3. Formulaire
+ *      syncAccountTypeRadios(), syncOngletsSuivis(), brancherOngletsSuivis(),
+ *      populateEnfantList()
+ *
+ *   4. Photo de profil
+ *      loadManualPhotoPreview() et l'envoi du fichier choisi
+ *
+ *   5. Prévisualisation du widget
+ *      refreshProJotePreview()
+ *
+ * DEUX PIÈGES, PAYÉS TOUS LES DEUX
+ * --------------------------------
+ * **Le script est réinjecté à chaque affichage de la page.** Jeedom change de
+ * page sans recharger le navigateur : ce fichier est donc évalué une nouvelle
+ * fois à chaque retour sur la page, dans le même contexte. Une variable
+ * déclarée avec `let` ou `const` au premier niveau lève alors
+ * « SyntaxError: redeclaration of let X », ce qui interrompt TOUT le script :
+ * la page perd l'ensemble de ses boutons, sans message à l'écran. Au premier
+ * niveau, utiliser `var`, ou envelopper dans une IIFE.
+ *
+ * **Le remplissage du formulaire par le cœur décoche ce qu'il ne trouve pas.**
+ * Une case à cocher liée directement à une clé de configuration absente se
+ * retrouve décochée, et la première sauvegarde enregistre ce faux « non ».
+ * C'est pourquoi les cases « Onglets suivis » lisent leur valeur dans un champ
+ * caché, où « vide » signifie « suivi » — même règle que ProJote::categorieActive()
+ * côté PHP.
+ */
 
-
 /*********************************************************************
-* Remplit le champs select avec la liste des enfants de l'équipement
+* Récupère la valeur d'un paramètre dans l'URL courante
 *********************************************************************/
 function getParameterByName(name, url = window.location.href) {
   // Cette fonction permet de récupérer la valeur d'un paramètre dans l'URL
@@ -118,7 +158,7 @@ function loadProJoteData(eqLogicId) {
 
       // Détecter compte parent via l'URL du token
       if (data.Token_pronote_url && data.Token_pronote_url.includes('parent.html')) {
-        $('input[name="accountType"][value="parent"]').prop('checked', true);
+        $('input[name="accountType"][value="parent"]').prop('checked', true).trigger('change');
         $('.form-group.listenfant').show();
         populateEnfantList(eqLogicId, data, function(selectedEnfant) {
           // Après un "Sauvegarder", Jeedom recharge la page avec saveSuccessFull=1
@@ -128,15 +168,16 @@ function loadProJoteData(eqLogicId) {
           }
         });
       } else {
-        $('input[name="accountType"][value="eleve"]').prop('checked', true);
+        $('input[name="accountType"][value="eleve"]').prop('checked', true).trigger('change');
         $('.form-group.listenfant').hide();
       }
 
       // Photo de profil
-      let profilePicturePath = '/plugins/ProJote/data/' + eqLogicId + '/profile_picture.jpg';
+      // Servie par fichier.php (session Jeedom exigée) : data/ est fermé.
+      let profilePicturePath = '/plugins/ProJote/core/php/fichier.php?id=' + eqLogicId + '&photo=pronote';
       $.get(profilePicturePath)
         .done(function () {
-          $('#local-picture').attr('src', profilePicturePath + '?' + new Date().getTime()).show();
+          $('#local-picture').attr('src', avecAntiCache(profilePicturePath)).show();
         })
         .fail(function () {
           $('#local-picture').hide();
@@ -181,6 +222,82 @@ function changeEnfant(eqLogicId, selectedEnfant) {
       waitForDataUpdate(eqLogicId, selectedEnfant);
     }
   });
+}
+
+/**
+ * Coche le bouton radio correspondant au type de compte enregistré.
+ *
+ * La valeur vit dans un champ caché ; les radios ne sont que l'habillage. Une
+ * configuration antérieure au correctif peut contenir un tableau ou une chaîne
+ * vide — on ne retient donc que « eleve » et « parent », et on retombe sur
+ * l'URL, qui est une source sûre : un portail « parent.html » est un compte
+ * parent, sans ambiguïté possible.
+ */
+function syncAccountTypeRadios() {
+  let valeur = $('#accountTypeValue').val();
+  if (valeur !== 'eleve' && valeur !== 'parent') {
+    let url = $('[data-l2key="url"]').val() || '';
+    valeur = url.includes('parent.html') ? 'parent' : 'eleve';
+    $('#accountTypeValue').val(valeur);
+  }
+  $('input[name="accountType"][value="' + valeur + '"]').prop('checked', true);
+}
+
+/**
+ * Coche les onglets suivis pour un équipement qui n'a jamais eu ce réglage.
+ *
+ * Les quatre cases « Onglets suivis » sont arrivées en 1.5.0. Un équipement
+ * créé avant n'a aucune de ces clés en configuration, et le remplissage du
+ * formulaire par le cœur de Jeedom laisse alors la case dans l'état où il la
+ * trouve — un état qui dépend de la version de Jeedom, pas de nous. Une case
+ * décochée à tort et sauvegardée couperait silencieusement une collecte que
+ * l'utilisateur n'a jamais demandé d'arrêter.
+ *
+ * On tranche donc explicitement : pas de réglage enregistré = onglet suivi,
+ * exactement ce que retourne ProJote::categorieActive() côté PHP.
+ */
+function syncOngletsSuivis() {
+  $('.pjw-onglet-case').each(function () {
+    let cle = $(this).attr('data-onglet');
+    let champ = $('.pjw-onglet-valeur[data-l2key="' + cle + '"]');
+    if (champ.length === 0) {
+      return;
+    }
+    let valeur = String(champ.val() === undefined ? '' : champ.val()).trim();
+    // Vide = réglage jamais enregistré = onglet suivi. Même règle que
+    // ProJote::categorieActive() côté PHP, qui prend 1 par défaut.
+    let suivi = (valeur === '' || valeur === '1');
+    $(this).prop('checked', suivi);
+    // On écrit la valeur déduite : la prochaine sauvegarde enregistre un état
+    // explicite plutôt qu'une chaîne vide à réinterpréter.
+    champ.val(suivi ? '1' : '0');
+  });
+}
+
+/**
+ * Reporte l'état des cases « Onglets suivis » dans leurs champs cachés.
+ *
+ * Appelé à chaque changement : le formulaire n'est lu qu'à la sauvegarde, et
+ * c'est le champ caché — pas la case — qui porte la valeur enregistrée.
+ */
+function brancherOngletsSuivis() {
+  $('.pjw-onglet-case').off('change.projote').on('change.projote', function () {
+    let cle = $(this).attr('data-onglet');
+    $('.pjw-onglet-valeur[data-l2key="' + cle + '"]').val($(this).is(':checked') ? '1' : '0');
+  });
+}
+
+/**
+ * Ajoute un paramètre anti-cache à une URL, avec le bon séparateur.
+ *
+ * Les URL de photo portent désormais une query string (fichier.php?id=…&photo=…).
+ * Y coller « ?_=<horodatage> » produisait « …&photo=pronote?_=123 » : le
+ * paramètre `photo` ne valait plus « pronote », le point d'accès refusait en
+ * 400, et la page de configuration n'affichait aucune photo — alors que le
+ * widget, dont l'URL est composée côté serveur, fonctionnait.
+ */
+function avecAntiCache(url) {
+  return url + (url.indexOf('?') === -1 ? '?' : '&') + '_=' + Date.now();
 }
 
 function resetFields() {
@@ -284,14 +401,27 @@ $(document).ready(function () {
 
   // Gestion de l'affichage du champ listenfant en fonction des radio buttons accountType
   $('input[name="accountType"]').change(function () {
+    // Le champ caché est la seule valeur que Jeedom enregistre : les radios ne
+    // sont plus que l'habillage (voir le commentaire dans ProJote.php).
+    $('#accountTypeValue').val($(this).val());
     if ($(this).val() === 'parent') {
       $('.form-group.listenfant').show();
     } else {
       $('.form-group.listenfant').hide();
     }
   });
-  // Trigger initial pour afficher/masquer selon la valeur par défaut
+
+  // Restaure les radios depuis la valeur enregistrée. Sans cela, l'équipement
+  // rouvrait toujours sur « Élève », quel que soit le type réellement choisi.
+  // Les valeurs héritées sont tolérées : avant le correctif, le champ pouvait
+  // contenir un tableau ou une chaîne vide, qu'on ne doit pas interpréter.
+  syncAccountTypeRadios();
+  // Trigger initial pour afficher/masquer selon la valeur restaurée
   $('input[name="accountType"]:checked').trigger('change');
+
+  // Onglets suivis : « pas de réglage » vaut « suivi » (cf. syncOngletsSuivis).
+  syncOngletsSuivis();
+  brancherOngletsSuivis();
 
   // Detection automatique parent dans l'URL lors de la saisie
   $('[data-l2key="url"]').on('input', function () {
@@ -345,13 +475,16 @@ $('#bt_Validate').on('click', function () {
   document.querySelector('.form-group.Login .fa-hourglass-half').classList.remove('hidden');
   document.querySelector('.form-group.Login .fa-check').classList.add('hidden');
   document.querySelector('.form-group.Login .fa-times').classList.add('hidden');
+  // Repartir d'une zone vide : un refus précédent resterait sinon affiché sous
+  // un sablier qui tourne, et laisserait croire à un nouvel échec immédiat.
+  $('#login-error-message').empty();
 
 
   //on valide si Url contient la chaine de caractéres parent.html si oui il faut cocher la case type="checkbox" id="Parent"
   if (Url.includes('parent.html')) {
     console.log('ProJote.js:: URL contient parent.html');
     // Si l'URL contient "parent.html", sélectionnez le radio "Parent"
-    $('input[name="accountType"][value="parent"]').prop('checked', true);
+    $('input[name="accountType"][value="parent"]').prop('checked', true).trigger('change');
     // Affiche le form-group listenfant
     $('.form-group.listenfant').show();
   }
@@ -373,8 +506,18 @@ $('#bt_Validate').on('click', function () {
     dataType: 'json',
     global: false,
     error: function (request, status, error) {
-      // Gestion des erreurs
+      // Sans ce traitement, un échec de transport laissait le sablier tourner
+      // indéfiniment et n'écrivait que dans la console : l'utilisateur restait
+      // devant une validation qui semblait ne jamais finir.
       console.error("AJAX Error:", request, status, error);
+      document.querySelector('.form-group.Login .fa-hourglass-half').classList.add('hidden');
+      document.querySelector('.form-group.Login .fa-times').classList.remove('hidden');
+      $('#error-message').text(
+        'Erreur : la requête de validation n\'a pas abouti (' +
+        (request && request.status ? 'HTTP ' + request.status : status) +
+        '). Si le code est 401, votre session Jeedom a expiré : rechargez la page ' +
+        'et reconnectez-vous.'
+      );
     },
     success: function (data) {
       // Traitement de la réponse JSON
@@ -398,6 +541,16 @@ $('#bt_Validate').on('click', function () {
         // Masquer le sablier et afficher la croix
         document.querySelector('.form-group.Login .fa-hourglass-half').classList.add('hidden');
         document.querySelector('.form-group.Login .fa-times').classList.remove('hidden');
+        // Le serveur explique toujours son refus dans « result » — session
+        // expirée, identifiants rejetés, adresse IP suspendue, serveur sans
+        // jeton d'application mobile. Cette explication était jetée : il ne
+        // restait qu'une croix rouge, muette, et rien dans les journaux quand
+        // le refus survenait avant la journalisation. Le flux QR Code, lui,
+        // affichait déjà ce message.
+        console.error('ProJote.js:: validation refusée —', data.result);
+        $('#login-error-message').text(
+          data.result || 'La validation a échoué, sans explication du serveur.'
+        );
         //je fais disparataire la coche au bout de 10 secondes
         setTimeout(function () {
           document.querySelector('.form-group.Login .fa-times').classList.add('hidden');
@@ -413,7 +566,27 @@ $('#bt_Validate').on('click', function () {
  ***************************************/
 // Les function suivante gére le copier selectionner ou "drop" de l'image QRCODE
 document.querySelector('.rectangle').addEventListener('paste', function (e) {
-  let { items } = e.clipboardData;
+  // Sans preventDefault, le navigateur insère lui-même le contenu collé dans
+  // la zone — elle est en contenteditable="true", faute de quoi l'événement
+  // « paste » ne lui parviendrait pas. On voyait donc DEUX QR codes : celui
+  // que le navigateur avait déposé, à sa taille d'origine, et la vignette de
+  // 200 px construite par displayImage(). Le gestionnaire « drop » ci-dessous
+  // s'en prémunissait déjà ; celui-ci l'avait oublié.
+  //
+  // Inconditionnel, y compris pour du texte : cette zone n'accueille qu'une
+  // image de QR Code, rien ne doit pouvoir s'y écrire.
+  e.preventDefault();
+  // Le presse-papiers peut être inaccessible (navigateur ancien, contexte non
+  // sécurisé). Comme on vient de neutraliser le comportement natif, il faut le
+  // dire plutôt que de laisser un collage sans effet ni explication.
+  let items = e.clipboardData && e.clipboardData.items;
+  if (!items || !items.length) {
+    $('#error-message').text(
+      'Erreur : le presse-papiers n\'est pas accessible. Utilisez le bouton ' +
+      '« Parcourir » pour choisir l\'image du QR Code.'
+    );
+    return;
+  }
   for (let i = 0; i < items.length; i++) {
     if (items[i].type.indexOf('image') !== -1) {
       let blob = items[i].getAsFile();
@@ -449,7 +622,18 @@ document.querySelector('.rectangle').addEventListener('drop', function (e) {
 
 // Dernier QR décodé avec succès — permet de relancer la saisie du PIN
 // en cliquant sur l'aperçu de l'image (voir displayImage).
-let lastQRData = null;
+//
+// `var` et non `let` : Jeedom charge les pages de plugin en AJAX dans
+// #div_pageContainer, et réinjecte la balise <script> à chaque retour sur la
+// page. Le fichier est donc réévalué dans le même contexte global, où un `let`
+// refuse d'être redéclaré — « SyntaxError: redeclaration of let lastQRData » —
+// ce qui interrompt le script et laisse la page de configuration sans aucun de
+// ses gestionnaires. `var` tolère la réévaluation ; la valeur repart à null,
+// ce qui est le comportement voulu pour un tampon de scan.
+//
+// C'est la seule déclaration au niveau global du fichier : tout le reste est
+// porté par des fonctions ou des callbacks, donc hors de portée du problème.
+var lastQRData = null;
 
 /**
  * Demande le code PIN puis envoie le QR au serveur.
@@ -1002,9 +1186,11 @@ $(document).on('click.projote', '#pjw-preview-refresh', function () {
 /**
  * Charge les miniatures de photo dans l'onglet Affichage pour un équipement donné.
  *
- * Teste l'existence des deux fichiers via GET HTTP :
- *   - /plugins/ProJote/data/{id}/profile_picture.jpg      → photo Pronote (démon)
- *   - /plugins/ProJote/data/{id}/profile_picture_manual.jpg → photo manuelle (upload)
+ * Teste l'existence des deux photos via GET HTTP, à travers le point d'accès
+ * authentifié — data/ est fermé, la photo d'un enfant ne doit pas être
+ * joignable par qui connaît l'URL :
+ *   - core/php/fichier.php?id={id}&photo=pronote → photo Pronote (démon)
+ *   - core/php/fichier.php?id={id}&photo=manual  → photo manuelle (upload)
  *
  * Affiche ou masque les blocs #pjw-pronote-photo-wrap / #pjw-manual-photo-wrap en conséquence.
  * Un timestamp est ajouté à l'URL pour contourner le cache navigateur.
@@ -1013,13 +1199,12 @@ $(document).on('click.projote', '#pjw-preview-refresh', function () {
  */
 function loadManualPhotoPreview(eqLogicId) {
   if (!eqLogicId) return;
-  let ts = '?_=' + Date.now();
-
   // Photo Pronote (téléchargée par le démon)
-  let pronotePath = '/plugins/ProJote/data/' + eqLogicId + '/profile_picture.jpg';
-  $.get(pronotePath + ts)
+  let pronotePath = avecAntiCache(
+    '/plugins/ProJote/core/php/fichier.php?id=' + eqLogicId + '&photo=pronote');
+  $.get(pronotePath)
     .done(function () {
-      $('#pjw-pronote-photo-img').attr('src', pronotePath + ts);
+      $('#pjw-pronote-photo-img').attr('src', pronotePath);
       $('#pjw-pronote-photo-wrap').show();
       $('#pjw-no-pronote-photo').hide();
     })
@@ -1029,10 +1214,11 @@ function loadManualPhotoPreview(eqLogicId) {
     });
 
   // Photo manuelle (uploadée par l'utilisateur)
-  let manualPath = '/plugins/ProJote/data/' + eqLogicId + '/profile_picture_manual.jpg';
-  $.get(manualPath + ts)
+  let manualPath = avecAntiCache(
+    '/plugins/ProJote/core/php/fichier.php?id=' + eqLogicId + '&photo=manual');
+  $.get(manualPath)
     .done(function () {
-      $('#pjw-manual-photo-img').attr('src', manualPath + ts);
+      $('#pjw-manual-photo-img').attr('src', manualPath);
       $('#pjw-manual-photo-wrap').show();
       $('#pjw-no-manual-photo').hide();
     })
@@ -1068,9 +1254,9 @@ $(document).on('change.projote', '#pjw-manual-photo-input', function () {
     dataType: 'json',
     success: function (data) {
       if (data && data.state === 'ok') {
-        let ts = '?_=' + Date.now();
-        let manualPath = '/plugins/ProJote/data/' + eqLogicId + '/profile_picture_manual.jpg';
-        $('#pjw-manual-photo-img').attr('src', manualPath + ts);
+        let manualPath = avecAntiCache(
+          '/plugins/ProJote/core/php/fichier.php?id=' + eqLogicId + '&photo=manual');
+        $('#pjw-manual-photo-img').attr('src', manualPath);
         $('#pjw-manual-photo-wrap').show();
         $('#pjw-no-manual-photo').hide();
         $('#pjw-manual-photo-status').text('Photo enregistrée.').css('color', 'green');
@@ -1108,3 +1294,27 @@ $(document).on('click.projote', '#pjw-manual-photo-delete', function () {
   });
 });
 
+
+/* Section « Paramètres avancés » de l'onglet Équipement, sous la fiche de
+   l'élève : repliée par défaut. Elle réunit ce qui se règle une fois, à la
+   mise en place — onglets Pronote collectés, fenêtre des devoirs, et
+   rapatriement des pièces jointes d'actualité, qui ne concerne que les
+   établissements publiant leurs documents ainsi. Inutile de l'imposer à
+   tout le monde à chaque ouverture de la page. */
+$(document).off('click', '#pjw-avance-bascule').on('click', '#pjw-avance-bascule', function (e) {
+    e.preventDefault();
+    var bloc = $('#pjw-avance');
+    var ouvert = bloc.is(':visible');
+    bloc.toggle(!ouvert);
+    $('#pjw-avance-fleche')
+        .toggleClass('fa-caret-right', ouvert)
+        .toggleClass('fa-caret-down', !ouvert);
+});
+
+/* Un exemple cliqué remplit le champ des mots reconnus. `change` est émis
+   explicitement : sans lui, le formulaire du coeur Jeedom ne verrait pas la
+   valeur et l'enregistrement repartirait avec l'ancienne. */
+$(document).off('click', '.pjw-pj-exemple').on('click', '.pjw-pj-exemple', function (e) {
+    e.preventDefault();
+    $('#pjw-pj-mots').val($(this).data('valeur')).trigger('change');
+});

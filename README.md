@@ -1,6 +1,6 @@
 # 📚 ProJote - Plugin JEEDOM Pronote
 
-![Version](https://img.shields.io/badge/version-1.4.1-blue)
+![Version](https://img.shields.io/badge/version-1.7.0-blue)
 ![License](https://img.shields.io/badge/license-AGPL%20v3-green)
 ![Jeedom](https://img.shields.io/badge/Jeedom-4.4+-orange)
 
@@ -57,8 +57,9 @@
 - Gestion sécurisée des tokens
 
 ✅ **Automatisation**
-- Synchronisation périodique configurable
-- Cron toutes les heures (horaire d'école)
+- Collecte automatique toutes les heures, dans une plage horaire réglable (7h–20h par défaut)
+- Cadence adaptée à chaque onglet : notifications et messagerie toutes les 3h, menus 2 fois par jour
+- Onglets suivis au choix : messagerie, cantine, notifications, compétences peuvent être coupés
 - Commandes d'actualisation manuelles
 - Webhooks pour intégrations externes
 
@@ -66,13 +67,15 @@
 - Compatible Jeedom Smart, Luna, Atlas
 - Support Raspberry Pi, Docker, DIY
 - Interface mobile responsive
+- Widgets mobiles pour notes, emploi du temps, devoirs, absences, retards,
+  punitions, notifications, compétences et photo
 
 ---
 
 ## 📋 Prérequis
 
 - **Jeedom 4.4** minimum
-- **Python 3.7+** avec environnement virtuel
+- **Python 3.9+** avec environnement virtuel
 - **PronotePy** (installé automatiquement)
 - **PHP 7.4+**
 - Port réseau **55369** disponible (configurable)
@@ -118,6 +121,7 @@ sudo chown www-data:www-data -R /var/www/html/plugins/ProJote/
 | Paramètre | Description | Par défaut |
 |-----------|-------------|-----------|
 | **Port du Démon** | Port socket pour communication | 55369 |
+| **Plage de collecte** | Heures entre lesquelles Pronote est interrogé automatiquement | 7h → 20h |
 | **Niveau de log** | Niveau de verbosité (debug/info/warning) | info |
 
 ### 2. Création d'un Équipement
@@ -153,9 +157,11 @@ Une fois l'équipement créé :
 
 | Paramètre | Description |
 |-----------|-------------|
-| **Horaire de récupération** | Heure de début des syncs (ex: 6h du matin) |
-| **Intervalle de synchro** | Fréquence de mise à jour (en minutes) |
-| **Actif** | Cochez pour activer la synchronisation |
+| **Actif** | Cochez pour activer la collecte automatique de cet équipement |
+| **Visible** | Affiche l'équipement et son widget sur le dashboard |
+
+La cadence n'est pas réglable équipement par équipement : la collecte suit le
+cron horaire du plugin, décrit ci-dessous.
 
 ---
 
@@ -228,7 +234,7 @@ Si [Pronote].Nombre d'absence augmente
 ⚠️ **Points importants**
 
 - **Tokens stockés localement** dans `/data/[equipmentId]/` (non synchronisés cloud)
-- **Mot de passe chiffré** (AES-256) en configuration
+- **Mot de passe chiffré** (AES-256-GCM, authentifié) lors de son passage au démon
 - **HTTPS recommandé** pour accéder à Jeedom
 - **Port socket (55369)** en localhost uniquement
 - **Logs sensibles** à vérifier en cas de problème
@@ -281,8 +287,7 @@ Vérifiez les **nouveautés** : [Changelog](https://aldarande.github.io/ProJote/
 
 Pour une documentation détaillée :
 - 📖 [Documentation officielle](https://aldarande.github.io/ProJote/fr_FR/index.html)
-- 🐛 [Signaler un bug](https://github.com/aldarande/ProJote/issues)
-- 💬 [Support Jeedom Community](https://community.jeedom.com/)
+- 🐛 [Signaler un bug — sujet « Bug ProJote » du forum Jeedom](https://community.jeedom.com/t/bug-projote/150998)
 
 ---
 
@@ -332,11 +337,14 @@ R: Non. Tout reste en local sur votre Jeedom. Aucune télémétrie.
 **Q: Puis-je utiliser plusieurs comptes?**  
 R: Oui! Créez plusieurs équipements ProJote (parent + enfants, par exemple).
 
-**Q: Quel est l'intervalle de synchro minimum?**  
-R: 1 minute par défaut, mais recommandé 5-10 minutes pour limiter les appels Pronote.
+**Q: À quelle fréquence les données sont-elles mises à jour?**  
+R: Une fois par heure, entre 7h et 20h. En dehors de cette plage, rien n'est
+collecté : la vie scolaire s'arrête le soir, et Pronote est souvent indisponible
+la nuit. La commande **Rafraîchir** reste utilisable à toute heure — c'est une
+action volontaire, pas une sollicitation automatique.
 
 ---
 
-**Version:** 0.8  
-**Dernière mise à jour:** 2024-02  
-**Support:** Jeedom 4.3+
+**Version :** 1.7.0  
+**Dernière mise à jour :** septembre 2026  
+**Support :** Jeedom 4.4+

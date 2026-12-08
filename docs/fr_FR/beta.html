@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Documentation BETA — Plugin ProJote</title>
-    <link rel="icon" href="../../plugin_info/ProJote_icon.png" type="image/png">
+    <link rel="icon" href="../assets/ProJote_icon.png" type="image/png">
     <style>
         /* ── Reset & base ─────────────────────────────── */
         *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -237,7 +237,7 @@
 <!-- ═══════════════ SIDEBAR ═══════════════ -->
 <aside class="sidebar">
     <div class="sidebar-logo">
-        <img src="../../plugin_info/ProJote_icon.png" alt="ProJote">
+        <img src="../assets/ProJote_icon.png" alt="ProJote">
         <span>ProJote</span>
     </div>
     <nav>
@@ -247,6 +247,7 @@
 
         <div class="sidebar-section">Démarrage</div>
         <a href="#presentation">Présentation</a>
+        <a href="#apercu">Aperçu</a>
         <a href="#installation">Installation</a>
 
         <div class="sidebar-section">Connexion</div>
@@ -282,6 +283,529 @@
 </div>
 
 <h1 id="beta-nouveautes">Nouveautés en cours</h1>
+
+<div class="callout callout-warning">
+    <strong>À la mise à jour : un cycle sans aucune alerte</strong>
+    Cette version change la façon dont le plugin reconnaît ce qu'il a déjà vu. L'index
+    constitué par la version précédente n'est plus comparable : plutôt que de vous
+    resservir tout l'historique de l'élève d'un coup, le plugin repose sa référence en
+    silence. <strong>Le premier relevé qui suit la mise à jour ne signale donc aucune
+    nouveauté</strong> — ni note, ni devoir, ni absence, ni punition. Ce n'est pas une
+    panne, et il n'y a rien à faire : la détection reprend normalement dès le relevé
+    suivant.
+</div>
+
+
+<h2>Le contenu des cours, dans un onglet « Cours » <span class="badge badge-new">1.8.0</span></h2>
+<p>Signalé sur le forum : un professeur avait mis le travail à faire dans le <em>Contenu</em> de
+la séance plutôt que dans « Travail à faire ». Le plugin ne relevait pas ce champ, et l'élève, qui
+suivait ses devoirs sur la tablette, ne l'a jamais vu.</p>
+<ul>
+    <li><strong>Une requête pour toute la semaine.</strong> Pronote livre le contenu séance par
+    séance si on le lui demande cours par cours. Le plugin demande d'un coup le cahier de textes
+    de la période, et le relève avec les devoirs.</li>
+    <li><strong>Les 5 derniers jours de cours, cours du jour compris.</strong> Retour d'un
+    bêta-testeur : les contenus du jour, ceux que l'application Pronote range sous
+    « Aujourd'hui », manquaient, et la liste remontait trop loin. pronotepy arrête la plage
+    demandée à minuit le dernier jour, ce qui écartait tous les cours du jour : c'est corrigé.
+    La fenêtre couvre maintenant les 5 derniers jours où l'élève avait cours selon l'emploi du
+    temps. Un mercredi, elle va du jeudi précédent à aujourd'hui ; le lundi matin, elle n'est
+    pas vide. Un jour entièrement annulé ne compte pas, et au retour des vacances elle ne remonte
+    pas au-delà de 21 jours.</li>
+    <li><strong>Seulement ce qui apprend quelque chose.</strong> Sur les comptes d'essai, la
+    plupart des entrées sans description ni pièce jointe sont des objectifs de programme
+    (« Appliquer des principes simples »). Elles sont écartées, et la liste s'arrête à 40 entrées, de quoi tenir 5 jours chargés (25 au départ coupaient le plus ancien).</li>
+    <li><strong>Un onglet à part.</strong> Une première version rangeait ces contenus dans une
+    section repliée sous les devoirs : elle se voyait mal sur une tablette, et mêlait des résumés de
+    séance au travail à faire. Ils ont maintenant leur onglet, avec un badge qui compte les séances
+    du jour.</li>
+    <li><strong>Trois lignes, puis un appui.</strong> Certains contenus font plusieurs milliers de
+    caractères. Chacun est coupé à trois lignes ; seuls ceux qui le sont vraiment portent un
+    chevron ▾ et se déplient, au doigt comme au clavier.</li>
+    <li><strong>Le panneau suit</strong>, avec une carte <em>Contenu des cours</em> par enfant.
+    Avec cette neuvième carte, les sections d'un élève passent sur une seule rangée qui défile
+    horizontalement, l'ascenseur au-dessus des cartes.</li>
+</ul>
+<p>Deux commandes s'ajoutent, <code>contenu_cours</code> et <code>Nb_contenu_cours</code>. Elles
+se remplissent au relevé qui suit la mise à jour. Si Pronote refuse le cahier de textes, les
+devoirs ne sont pas perdus pour autant : seul le contenu reste vide.</p>
+
+
+<h2>Deux connexions impossibles, signalées par un utilisateur <span class="badge badge-fix">1.8.1</span></h2>
+<p>Un utilisateur a trouvé et contourné deux défauts dans pronotepy, en modifiant la bibliothèque
+elle-même. Les deux sont réels ; ils sont désormais corrigés dans le plugin, sans toucher à
+pronotepy.</p>
+<ul>
+    <li><strong>Le nom d'appareil.</strong> Quand l'établissement impose l'enregistrement des
+    appareils, Pronote demande un nom, et pronotepy s'arrête sans lui. ProJote n'en donnait
+    aucun. Il envoie maintenant <em>Domotique</em>, un nom neutre et fixe, qui ne nomme ni
+    Jeedom ni le plugin et ne se règle pas. Plutôt que de le passer aux vingt appels de connexion du plugin, il est fourni au
+    seul endroit où pronotepy en a besoin. Ce nom est une étiquette : l'identité de l'appareil
+    reste son identifiant et son jeton, auxquels rien ne change.</li>
+    <li><strong>La fausse suspension d'IP.</strong> pronotepy cherchait « IP » n'importe où dans
+    la page de connexion, qui porte le nom de l'établissement en majuscules : SAINT-PHIL<strong>IP</strong>PE
+    suffisait. Chercher à la place le message anglais de pronotepy, comme proposé, aurait
+    désactivé la détection, car cette phrase n'apparaît jamais dans la page de Pronote. La
+    suspension n'est plus retenue que si la page de connexion normale manque et que la page parle
+    d'« IP » comme d'un mot, ou de suspension. Vérifié sur le vrai pronotepy : la page de
+    démonstration retitrée « COLLEGE SAINT-PHILIPPE » se lit normalement, une page de suspension est
+    toujours reconnue.</li>
+</ul>
+
+
+<h2>Lisible en thème clair comme en sombre <span class="badge badge-fix">1.8.0</span></h2>
+<p>Les contrastes du widget ont été mesurés texte par texte, sur les deux thèmes de Jeedom.
+Le seuil de lisibilité est 4,5 :</p>
+<pre><code>                         clair          sombre
+Texte d'un devoir        2,26 → 4,81    3,31 → 6,89
+Date d'un devoir         1,96 → 5,99    2,79 → 6,89
+Date d'une note          1,56 → 5,99    — → 5,02
+Onglet inactif           2,17 → 7,25    3,15 → 5,60
+Note en vert             2,09 → 4,90    3,62 → 4,95
+Note en orange           2,08 → 5,22    3,64 → 5,12
+Note en rouge            2,66 → 4,61    2,92 → 5,05</code></pre>
+<p>La cause était double : Jeedom écrit en gris moyen (clair) ou en gris clair (sombre), et le
+widget atténuait encore ce gris pour hiérarchiser ses textes. Le texte part désormais de la
+couleur de contraste du thème, et aucune atténuation ne descend sous 0,72. Restent sous le seuil,
+volontairement, la couleur d'accent (un réglage) et la pièce jointe restée chez Pronote.</p>
+
+
+<h2>Une panne réseau n'est plus une session expirée <span class="badge badge-fix">1.7.2</span></h2>
+<p>Le 20 octobre, le journal d'un équipement raconte une panne de Pronote, et le centre de
+messages une tout autre histoire :</p>
+<pre><code>15:02 ERROR  traitement abandonné (timeout dur 120s, Pronote/ENT injoignable ?)
+16:17 ERROR  Connexion au jeton impossible : ('Connection aborted.',
+             TimeoutError(110, 'Connection timed out'))
+16:17 ERROR  Tous les jetons disponibles ont été refusés pour l'équipement 767.
+→ centre de messages : « Session expirée — Veuillez rescanner le QR code ou
+  re-valider les identifiants. »</code></pre>
+<p>À 17 h, le relevé suivant s'est reconnecté <strong>sans aucune action</strong>. Le jeton
+n'avait jamais été en cause : le serveur de l'établissement ne répondait pas. Le plugin savait
+pourtant reconnaître un incident passager — il s'en servait pour épargner le jeton de secours,
+puis l'oubliait trois lignes plus loin et retombait dans le chemin « jeton refusé ».</p>
+<ul>
+    <li><strong>Un statut à part.</strong> Un serveur qui ne répond pas donne « Pronote
+    injoignable » : le widget signale que les données sont figées, sans presser de revalider
+    quoi que ce soit — exactement ce qu'il fait déjà pour une suspension d'adresse IP.</li>
+    <li><strong>Le compteur d'échecs n'est plus alimenté.</strong> Deux cycles perdus sur une
+    panne réseau rapprochaient du blocage « Token expiré. Trop de tentatives échouées » — et
+    celui-là, il faut vraiment rescanner pour en sortir. Le timeout dur de 120 s comptait lui
+    aussi un échec ; plus maintenant.</li>
+    <li><strong>Un seul message, et seulement si cela dure.</strong> Trois relevés sans réponse
+    (ou six heures) valent un message, qui s'efface de lui-même au premier relevé réussi.
+    Jusqu'ici, chaque cycle en empilait un.</li>
+    <li><strong>Le journal passe en avertissement.</strong> Une panne chez l'hébergeur du
+    collège n'est pas une erreur du plugin.</li>
+</ul>
+<p>Quand Pronote refuse vraiment la connexion, le message ne tranche plus non plus : il dit
+« Pronote a refusé la connexion. Si cela se répète au prochain cycle, revalidez le compte (QR
+code ou identifiants) ». PRONOTE n'explique pas ses refus, et un refus isolé se répare le plus
+souvent seul au relevé suivant — c'est d'ailleurs ce que fait le jeton de secours, sans rien
+demander à personne.</p>
+<p>Trente-et-un tests gardent la frontière, dont le timeout dur du worker et la trace exacte
+du 20 octobre.</p>
+
+
+<h2>« Alertes » se sépare en deux <span class="badge badge-new">1.7.1</span></h2>
+<p>L'onglet <em>Alertes</em> empilait deux sections de nature différente : « Événements
+ProJote » — ce que le plugin repère lui-même en comparant deux relevés — et
+« Notifications Pronote », les actualités publiées par l'établissement. Rien ne disait que
+l'un venait de ProJote et l'autre de l'établissement.</p>
+<ul>
+    <li><strong>Onglet Évèn.</strong> — les évènements ProJote, badge = leur nombre.</li>
+    <li><strong>Onglet Notif.</strong> — les actualités et leurs pièces jointes,
+    badge = le nombre de non-lues.</li>
+</ul>
+<p>Les deux entrent aussi dans le <strong>panneau</strong>, qui ne les affichait pas du tout —
+disquettes comprises, avec les mêmes états que dans le widget.</p>
+<p>Il reste trois onglets aux noms proches : <em>Carnet</em> (les évènements de vie scolaire de
+Pronote), <em>Évèn.</em> (ceux que ProJote fabrique) et <em>Notif.</em> Le premier vient de
+l'établissement, le deuxième du plugin, le troisième de l'établissement également mais sous
+forme d'annonces.</p>
+
+<h2>Pièces jointes des actualités <span class="badge badge-new">1.7.1</span></h2>
+<p>Demandé par un utilisateur dont l'établissement ne remplit pas l'onglet <em>Menu</em> de
+Pronote, mais attache un PDF à une actualité. La contrainte posée était de <strong>ne pas
+télécharger systématiquement tous les fichiers</strong>.</p>
+
+<p>Deux mesures ont décidé de la forme.</p>
+<ul>
+    <li><strong>Énumérer ne coûte rien.</strong> <code>attachments()</code> et
+    <code>content()</code> partagent la même réponse, déjà obtenue et mémorisée : sur les
+    comptes de démonstration, <code>contenu = 1 requête, pièces jointes = 0</code>. On peut
+    donc toujours dire ce qui existe, et ne prendre que le choix de l'utilisateur.</li>
+    <li><strong>L'URL d'une pièce jointe meurt avec la session.</strong> Elle porte
+    <code>?Session=…</code> et un bloc chiffré avec la clé de session. Impossible de la
+    ranger dans une commande pour la suivre plus tard : le fichier se rapatrie pendant le
+    relevé, ou pas du tout.</li>
+</ul>
+
+<p>D'où l'affichage retenu, dans l'onglet <em>Notifications</em> du widget : chaque pièce jointe
+apparaît avec une disquette, <strong>opaque et cliquable</strong> quand le fichier est sur le
+disque, <strong>grisée</strong> quand il est resté chez Pronote. On voit ce qui existe
+<em>et</em> ce qui a été pris.</p>
+
+<p>La configuration gagne une section <em>Paramètres avancés</em>, repliée par défaut, dans
+l'onglet <em>Équipement</em> sous la fiche de l'élève : un interrupteur
+(fermé au départ), un champ de mots reconnus avec des exemples cliquables, et une durée de
+rétention de 30 jours. Les fichiers vont dans <code>data/&lt;équipement&gt;/file/</code>, sous
+un nom assaini — il vient de Pronote et ne doit jamais composer un chemin.</p>
+
+<h3>Ne pas réécrire le même fichier</h3>
+<p>La requête conditionnelle devait rendre la vérification gratuite. Mesure faite contre un
+serveur Pronote réel :</p>
+<pre><code>07:48:54  Pièce jointe rapatriée : Diverse_Hands_in_Solidarity_Poster.png (1317869 octets)
+07:55:42  … inchangée, conservée (contenu identique, mais le serveur l'a renvoyé)</code></pre>
+<p>Le serveur <strong>ignore</strong> <code>If-Modified-Since</code> et renvoie le fichier
+entier. C'est donc la comparaison d'empreinte qui tranche : elle épargne la réécriture et
+préserve la date de rapatriement dont dépend la rétention.</p>
+<p>Le contenu transite à chaque relevé des actualités, soit toutes les trois heures. C'est un
+choix assumé : un délai de revérification avait été essayé, puis retiré — il retardait la
+détection d'un menu republié, ce qui est précisément ce qu'on cherche à voir. La cadence des
+actualités borne la dépense, et le plafond de 5 Mo par fichier aussi.</p>
+
+<p>Cinquante-deux tests couvrent le chemin : les mots-clés, la sélection, l'assainissement du
+nom — y compris les tentatives de remontée de dossier —, le 304, le serveur qui l'ignore, le
+délai de revérification et la rétention.</p>
+
+<h2>Revue d'ergonomie du widget et du panneau <span class="badge badge-new">1.7.1</span></h2>
+<p>Cinq points relevés en mesurant le rendu réel des trois comptes d'essai, puis corrigés.</p>
+<ul>
+    <li><strong>Cinq onglets sur onze étaient hors d'atteinte.</strong> La barre fait ~650 px avec
+    ses onze entrées ; la largeur par défaut d'une tuile ProJote est de 360 px. En
+    <code>nowrap</code> et sans défilement, les derniers onglets sortaient du cadre — ni visibles,
+    ni accessibles. Sur une tuile de 368 px : Menu, Messagerie, Statistiques, Alertes et
+    Compétences (vingt-deux évaluations) perdus. La barre revient à la ligne, et les onglets
+    passent de 20 à 24 px de haut, minimum recommandé pour le doigt.</li>
+    <li><strong>Chaque note comptait double.</strong> Pronote rend la même note sous chacun des
+    découpages qui la contiennent : <strong>104 entrées pour 53 notes réelles</strong> sur un
+    compte à trois trimestres. Une note n'est plus retenue qu'une fois, sous sa période la plus
+    précise — ce que les absences faisaient déjà.</li>
+    <li><strong>Sept textes sous le seuil de contraste.</strong> Mesures sur le rendu :</li>
+</ul>
+<pre><code>Màj (heure de mise à jour)   1,99  →  5,88
+Onglet inactif               3,35  →  5,88
+Sous-ligne de devoir         3,35  →  5,88
+« Aucun devoir »             1,99  →  5,88
+Établissement                3,98  →  5,88
+Titre de colonne EDT         3,98  →  5,88
+Titre de section devoirs     2,85  →  5,88      (seuil AA : 4,5)</code></pre>
+<ul>
+    <li><strong>Le panneau ne gaspille plus sa hauteur.</strong> Une section vide occupait un bloc
+    entier — jusqu'à 596 px pour « Aucun devoir », étirée sur la hauteur de la liste des notes
+    voisine. Elle se replie sur une ligne de 37 px, mention à droite du titre, et reste visible.</li>
+    <li><strong>Une hiérarchie dans le panneau.</strong> Les huit sections portaient le même
+    bandeau vert plein : « Identité » pesait autant que « Emploi du temps ». Le bandeau courant est
+    désormais une teinte légère avec un filet d'accent, et seule la carte d'identité garde le vert
+    plein. Le carnet de vie scolaire y fait son entrée, en compteur et en section.</li>
+</ul>
+<p>Enfin, la liste <em>Onglet par défaut</em> de l'onglet <em>Affichage</em> s'arrêtait aux
+punitions : six onglets existants n'y figuraient pas, dont le Carnet. Les onze sont proposés.</p>
+
+<h2>Nouveautés : ne plus crier à chaque cycle <span class="badge badge-fix">1.7.1</span></h2>
+<p>Le centre d'alertes affichait la même ligne heure après heure :</p>
+<pre><code>23/09/2026 12:01  Nouvelle note — MATHEMATIQUES : Absent / 20
+23/09/2026 11:03  Nouvelle note — MATHEMATIQUES : Absent / 20
+23/09/2026 11:00  Nouvelle note — MATHEMATIQUES : Absent / 20
+23/09/2026 10:00  Nouvelle note — MATHEMATIQUES : Absent / 20</code></pre>
+<p>Ce n'était pas cette note en particulier. Le plugin retient ce qu'il a déjà vu par
+l'identifiant que Pronote attribue à chaque élément — et cet identifiant ne vaut que pour la
+session qui l'a émis. Relevé sur deux cycles consécutifs d'un compte réel :</p>
+<pre><code>AVANT   33#VCQp0sBVDaM9…   33#eQc2PEWI-2Lsmk6…   33#TwEveNN3yEQd…
+APRÈS   33#pddQAfJ1EmFs…   33#ZA1NMDEJbjjYwh…   33#NmxebN9T2akQ…
+
+identifiants stables : 0 sur 3</code></pre>
+<p>Toutes les notes étaient donc neuves à chaque cycle, et le libellé retenu étant celui de la
+plus récente, c'est la même phrase qui revenait. Les absences étaient touchées de la même façon :
+un compte de démonstration annonçait ses seize absences comme nouvelles. Les <strong>devoirs</strong>,
+eux, ne se répétaient jamais — faute d'identifiant exposé par Pronote, ils étaient déjà reconnus à
+leur contenu. C'est ce qui a mis sur la piste.</p>
+<ul>
+    <li><strong>Notes et absences sont reconnues à leur contenu.</strong> Période, matière, date et
+    valeur pour une note ; dates de début et de fin pour une absence. Le commentaire du professeur
+    et la moyenne de classe en sont exclus : modifiés après coup, ils auraient fait réapparaître la
+    note comme neuve. Contrepartie assumée — deux notes identiques le même jour dans la même
+    matière se confondent, et la seconde n'est pas annoncée.</li>
+    <li><strong>La bascule ne réveille personne.</strong> L'index des éléments déjà vus porte
+    désormais un numéro de format. Au premier cycle qui suit la mise à jour, l'ancien index n'est
+    pas comparable : le plugin repose sa référence en silence, exactement comme au tout premier
+    branchement, plutôt que de ressortir tout l'historique de l'élève d'un coup.</li>
+</ul>
+<p>Vérifié sur un cycle réel : après la migration, deux cycles consécutifs n'ont ajouté aucune
+alerte, là où chacun en ajoutait une auparavant. Les <strong>punitions</strong> restent signées par
+leur identifiant — elles viennent de la même réponse que les absences et sont donc probablement
+touchées aussi, mais aucun compte éprouvé n'en portait pour le vérifier.</p>
+
+<h2>Le carnet dans le widget, et la durée des absences <span class="badge badge-new">1.7.1</span></h2>
+<p>Deux corrections d'affichage, trouvées en relisant le widget et le panneau section par section.</p>
+<ul>
+    <li><strong>Un onglet <em>Carnet</em>.</strong> Les observations, défauts de carnet et mesures
+    conservatoires étaient relevés depuis la 1.7.0 et transmis au widget — mais ni le widget ni le
+    panneau ne les lisaient. Seule la commande isolée, posée à la main sur un tableau de bord, les
+    montrait. Sur le compte éprouvé, neuf entrées de carnet restaient invisibles dans la vue
+    d'ensemble. L'onglet les affiche désormais avec leur compteur, une couleur par catégorie et la
+    date de chaque entrée.</li>
+    <li><strong>« 2j 6h00h ».</strong> L'unité des heures était doublée — Pronote renvoie déjà
+    « 6h00 », le widget y ajoutait un « h ». Et les « jours » n'en sont pas : le champ
+    <code>NbrJours</code> compte des <strong>demi-journées</strong>. Vérifié sur les données brutes
+    du serveur : une absence du 16/09 08:00 au 16/09 18:00 — une seule journée — y vaut 2, et une
+    absence du mardi au lundi suivant en vaut 9, soit cinq jours ouvrés moins le mercredi
+    après-midi. C'est la bibliothèque Pronote qui nomme ce champ <code>days</code>, d'où le
+    malentendu. La durée se lit maintenant « 2 demi-j · 6h00 ».</li>
+</ul>
+
+<h2>Actualités : un contenu demandé pour la mauvaise personne <span class="badge badge-fix">1.7.1</span></h2>
+<p>Pronote ne renvoie pas le texte d'une information « dans l'absolu » : il le renvoie
+<em>pour un destinataire</em>, nommé dans la requête. La bibliothèque y inscrit la ressource du
+compte connecté, établie une fois pour toutes à la connexion — et sur un compte parent, c'est
+<strong>le parent</strong>. Sélectionner un enfant ne la met pas à jour.</p>
+<p>La requête partait donc signée de l'enfant et adressée au parent. Les deux identifiants se
+distinguent à l'œil dans le journal — l'enfant est un <code>46#…</code>, le parent un
+<code>128#…</code> :</p>
+<pre><code>Signature.membre        = 46#IUxbnVyNqlh…     (l'enfant)
+data.actualite.public   = 128#H2curZ6ote…    (le parent)
+→ Unknown error from pronote: 20 | La page a expiré ! (11)</code></pre>
+<p>Le symptôme était discret : titre, auteur, catégorie et date s'affichaient normalement, seul
+le texte manquait. Le coût l'était moins — chaque échec déclenchait une reconnexion complète,
+suivie d'un rejeu qui repartait avec le même identifiant. Trois informations sur le compte
+éprouvé, trois reconnexions, aucun texte récupéré.</p>
+<p>La requête désigne désormais l'enfant sélectionné et aboutit du premier coup. Les comptes
+élève n'étaient pas touchés : chez eux, la ressource du compte <em>est</em> l'élève. Six tests
+gardent le chemin, dont un qui vérifie qu'aucune reconnexion n'est plus déclenchée, et un autre
+que la charge de l'appelant n'est pas modifiée au passage.</p>
+
+<h2>Session expirée : le rejeu et la cascade <span class="badge badge-fix">1.7.1</span></h2>
+<p>Version de maintenance. La 1.7.0 avait appris au plugin à distinguer une session morte d'un
+droit refusé, et à relire les périodes pour réessayer (voir plus bas). Le journal d'un
+bêta-testeur, le 22 septembre, a montré que cela ne suffisait pas :</p>
+<pre><code>11:02:27 ERROR … pour les absences : Session PRONOTE expirée malgré une reprise
+11:02:28 ERROR … pour les retards  : … et reprise déjà tentée sur ce cycle</code></pre>
+<ul>
+    <li><strong>Le rejeu repartait avec un identifiant mort.</strong> Quand la session expire, la
+    bibliothèque Pronote se reconnecte seule puis rejoue la requête — mais telle qu'elle avait
+    été formée <em>avant</em> la reconnexion. L'identifiant de période y est celui de la session
+    qu'on vient de quitter : le rejeu ne pouvait pas aboutir, et il coûtait une reconnexion
+    complète pour rien. La requête est maintenant reconstruite à chaque tentative, la période
+    étant retrouvée par son nom — seul repère qui survit à une reconnexion. Le défaut existait
+    aussi bien sur les comptes parent que sur les comptes élève ; les deux chemins partagent
+    désormais la même reprise, plutôt que d'en tenir chacun une copie.</li>
+    <li><strong>Une panne constatée ne se redécouvre plus quatre fois.</strong> Si le rattrapage
+    échoue malgré tout, l'onglet est noté hors d'usage pour le reste du cycle : les trois relevés
+    suivants s'abstiennent au lieu de refaire chacun une requête, une reconnexion et un rejeu.
+    L'onglet coûtait cinq reconnexions par cycle chez ce bêta-testeur, à chaque cycle — le
+    régime même qui avait valu la suspension d'adresse IP du 13 septembre. Il en coûte deux au
+    pire.</li>
+</ul>
+<p>La distinction posée en 1.7.0 reste entière : elle porte sur ce qu'il faut <em>tenter</em>.
+Une fois la tentative faite et perdue, « Accès refusé » et « La page a expiré » mènent au
+même endroit, et rien ne justifie de le redécouvrir trois fois.</p>
+<p>Vérifié sur un cycle réel : là où le relevé ne ramenait plus rien, il ramène de nouveau ses
+seize absences et son retard, les treize onglets relevés à l'instant, sans une erreur. Douze
+tests supplémentaires gardent le chemin — dont le rejeu, dont on vérifie qu'il porte bien la
+période de la session neuve, et la charge de l'appelant, qu'on ne doit pas modifier au passage.</p>
+
+<h2>Garde-fou contre la publication de données personnelles <span class="badge badge-sec">1.7.0</span></h2>
+<p>Le dépôt du plugin est public. Entre janvier 2025 et septembre 2026, il a porté — sans que
+personne s'en aperçoive — des données d'exécution qui n'avaient rien à y faire. Elles ont été
+retirées, et l'historique réécrit : supprimer un fichier ne l'efface pas du passé, c'est
+justement ce qui avait échoué dix-huit mois plus tôt.</p>
+<p>Pour que cela ne se reproduise pas, un contrôle s'exécute maintenant <strong>avant chaque
+publication</strong> et refuse ce qu'elle ajouterait de suspect :</p>
+<ul>
+    <li>les répertoires de données et d'environnement virtuel, qui n'ont jamais leur place dans
+    un commit ;</li>
+    <li>une URL PRONOTE d'établissement réel — le serveur de démonstration reste autorisé, ses
+    identifiants étant publics ;</li>
+    <li>une chaîne hexadécimale assez longue pour être un jeton, un identifiant d'espace dans une
+    URL, une adresse de courriel, un chemin Windows nommant la session de la machine.</li>
+</ul>
+<p><strong>Les noms des personnes à protéger ne sont pas dans le dépôt</strong>, et c'est tout
+l'intérêt : les y écrire pour empêcher qu'ils y soient publiés n'aurait aucun sens. Ils se
+déclarent dans un fichier local que git ignore. Un motif mal écrit provoque une erreur franche
+plutôt qu'un silence — un filtre de confidentialité muet est pire que pas de filtre, parce qu'il
+rassure.</p>
+<p>Le contrôle tourne aussi dans l'intégration continue, sur la totalité du contenu, pour le cas
+où le garde-fou local serait contourné ou absent d'un autre clone. Vingt-cinq tests le couvrent,
+dont un qui le rejoue sur le dépôt lui-même.</p>
+<div class="callout callout-info">
+    <strong>Rien ne change pour vous</strong>
+    Ce dispositif concerne la fabrication du plugin, pas son fonctionnement. Aucun réglage,
+    aucune commande, aucun comportement du plugin installé n'est modifié.
+</div>
+
+<h2>Reprise après expiration de session <span class="badge badge-fix">1.7.0</span></h2>
+<p>Pronote est une application à état : l'identifiant d'une période — un trimestre, un semestre —
+ne vaut que pour la session qui l'a émis. Quand la session expire en cours de relevé, la
+bibliothèque se reconnecte d'elle-même et rejoue la requête, mais <strong>avec le même
+identifiant</strong>, désormais périmé. Le rejeu échoue donc exactement comme la tentative.</p>
+<p>Le plugin en concluait que l'onglet <em>Présence</em> lui était refusé, et abandonnait les
+quatre relevés du cycle — absences, retards, punitions, évènements — là où relire la liste des
+périodes aurait suffi. Relevé chez un bêta-testeur le 19 septembre :</p>
+<pre><code>ERROR - Collecte en erreur pour les absences : Onglet Présence (19)
+        inaccessible … Unknown error from pronote: 20 | La page a expiré ! (11)</code></pre>
+<ul>
+    <li><strong>Les deux messages ne sont plus confondus.</strong> « Accès refusé » est un droit
+    non accordé : c'est définitif, insister ne sert à rien. « La page a expiré » est une session
+    morte : les objets sont à relire. Ils appelaient jusqu'ici la même réaction — l'abandon.</li>
+    <li><strong>Une reprise, et une seule par cycle.</strong> Les périodes sont relues et le relevé
+    recommencé. La limite est délibérée : chaque reprise passe par une authentification complète,
+    et leur accumulation a déjà valu une suspension d'adresse IP par Pronote. Mieux vaut un cycle
+    sans absences qu'une adresse bloquée une heure.</li>
+    <li><strong>Écrit une fois pour les trois relevés.</strong> Absences, retards et punitions
+    partageaient la même boucle recopiée trois fois ; elle est maintenant unique. Trois copies
+    d'une reprise, ce sont trois façons de diverger.</li>
+</ul>
+<p>Onze tests couvrent le chemin : le cas nominal qui ne doit rien coûter, la reprise qui aboutit,
+la seconde reprise refusée, l'expiration qui persiste, et le droit refusé qu'aucune reprise ne
+doit venir masquer.</p>
+
+<h2>ENT : trois entrées qui ne menaient nulle part <span class="badge badge-fix">1.7.0</span></h2>
+<p>La liste <em>Mode CAS</em> est écrite dans le plugin, tandis que les connecteurs ENT vivent dans
+la bibliothèque Pronote, qui en retire et en renomme au fil de ses versions. Trois entrées
+n'existaient plus : <code>pronotepy.ent</code> — le nom du module, jamais un ENT —,
+<code>ozecollege_yvelines</code> et <code>pronote_hubeduconnect</code>.</p>
+<p>Les choisir revenait à se connecter <strong>sans ENT</strong>, sans le moindre message. Sur un
+établissement protégé par EduConnect, la connexion échouait alors sur une erreur technique venue
+des entrailles de la bibliothèque, que rien ne rattachait au réglage fautif — le symptôme signalé
+depuis Poitiers et Nantes.</p>
+<ul>
+    <li>La liste correspond maintenant exactement aux connecteurs disponibles, et trois oubliés
+    y entrent : <code>bordeaux</code>, <code>cas_arsene76</code>, <code>cas_ent27</code>.</li>
+    <li>Un ENT devenu inconnu <strong>arrête la validation</strong> avec un message qui le nomme et
+    énumère les choix valides, au lieu de laisser la connexion partir sans lui.</li>
+    <li>Un test compare la liste du formulaire aux connecteurs réellement installés : les deux ne
+    pourront plus dériver en silence.</li>
+</ul>
+<div class="callout callout-info">
+    <strong>Académie de Nantes</strong>
+    Il n'existe pas d'entrée « ac_nantes » : l'ENT y est e-lyco, soit <code>ent_elyco</code>.
+</div>
+
+<h2>Messagerie réparée <span class="badge badge-fix">1.7.0</span></h2>
+<p>Deux comptes, deux échecs à chaque cycle, deux causes sans rapport.</p>
+<ul>
+    <li><strong>Deux listes que tous les serveurs ne renvoient pas.</strong> La bibliothèque qui
+    dialogue avec Pronote suppose toujours présentes les étiquettes de discussion, puis les
+    discussions elles-mêmes ; certains établissements n'en renvoient aucune des deux. Sur ceux-là,
+    la messagerie échouait à chaque cycle et l'onglet restait vide pour toujours. Aucune version
+    publiée ne corrige ce point — le plugin complète donc la réponse par des listes vides, ce qui
+    correspond à la situation réelle : aucune étiquette, aucune discussion.</li>
+    <li><strong>Une messagerie que l'établissement n'a pas ouverte.</strong> Ce n'est pas une panne,
+    et c'était pourtant écrit en erreur toutes les heures. C'est désormais noté sans alarme.</li>
+</ul>
+
+<h2>Évènements de vie scolaire <span class="badge badge-new">1.7.0</span></h2>
+<p>Pronote range tous les évènements du Carnet dans une même liste, distingués par un code interne.
+La bibliothèque utilisée par le plugin n'en reconnaît que trois — absence, retard, punition — et
+écarte le reste sans un mot. Sur un compte éprouvé le 17 septembre, le plugin annonçait
+<em>zéro punition</em> quand le Carnet portait <strong>neuf entrées</strong> : cinq observations,
+trois défauts de carnet, une mesure conservatoire.</p>
+<p>Trois commandes apparaissent — la liste, le dernier évènement, le compteur — pour une seule
+requête supplémentaire par cycle. La catégorie se décoche dans <em>Onglets suivis</em>.</p>
+<div class="callout callout-info">
+    <strong>Au passage</strong>
+    Une commande ne se vide plus quand son onglet n'est pas relevé. Depuis la 1.5.0 un onglet peut
+    manquer — coupé, ou en échec sans valeur antérieure — et Jeedom écrivait alors « Pas de …
+    retourné » par-dessus la valeur en place. Vingt-quatre commandes étaient concernées.
+</div>
+
+<h2>Chiffrement authentifié du mot de passe <span class="badge badge-sec">1.7.0</span></h2>
+<p>À la validation de vos identifiants, le mot de passe passe de l'interface au programme de
+connexion sous forme chiffrée. AES-256-CBC protégeait ce contenu sans le signer : une charge
+modifiée en route se déchiffrait en octets quelconques, que rien ne distinguait d'un mot de passe.
+<strong>AES-256-GCM</strong> la refuse.</p>
+<div class="callout callout-info">
+    <strong>Rien à migrer</strong>
+    Ce chiffré ne vit que le temps d'une validation ; il n'est jamais conservé. Les jetons gardés en
+    base, eux, sont chiffrés par Jeedom lui-même et ne sont pas concernés.
+</div>
+<p>La préparation de ce changement a montré que la connexion par identifiants en cours de cycle
+n'était plus jamais empruntée par le démon. Les deux fonctions concernées et leur fonction de
+déchiffrement ont été supprimées : le déchiffrement ne vit plus qu'à un seul endroit.</p>
+
+<h2>Affichages mobiles, et démon découpé <span class="badge badge-new">1.6.0</span></h2>
+<ul>
+    <li><strong>Neuf affichages mobiles.</strong> Notes, emploi du temps, devoirs, absences, retards,
+    punitions, notifications, compétences et photo sont stockés en JSON dans leur commande. Le tableau
+    de bord savait les afficher, pas le mobile : on y lisait la chaîne JSON brute. Les nouveaux
+    affichages sont sobres — aucune couleur imposée, ils suivent le thème de votre Jeedom — et
+    tronquent les listes longues en comptant le reste.</li>
+    <li><strong>Les équipements existants sont repris.</strong> L'affichage d'une commande n'est choisi
+    qu'à sa création : les nouveaux affichages sont posés à la première sauvegarde, et seulement sur
+    les commandes restées sur l'affichage par défaut.</li>
+    <li><strong>Quinze secondes d'attente par cycle supprimées.</strong> Sept pauses de cinq secondes
+    traînaient dans la collecte, dont trois sur le cas le plus courant — aucun devoir, aucune
+    notification, aucune punition. Aucune n'attendait rien. Mesuré : 10,5 s → 0,3 s sur les cinq
+    onglets concernés.</li>
+    <li><strong>Le démon est découpé en modules</strong> (4 463 → 2 518 lignes), et les collecteurs
+    sont couverts par des tests. Aucun changement à l'usage : la charge produite par un cycle est
+    identique à l'octet près sur les comptes de démonstration.</li>
+</ul>
+
+<h2>Cadence de collecte et onglets suivis <span class="badge badge-new">1.5.0</span></h2>
+<p>Les douze onglets Pronote étaient relevés à chaque cycle, sans distinction. Mesuré sur un compte
+réel, cela coûtait <strong>113 requêtes et 5 ré-authentifications</strong> par heure et par enfant —
+et Pronote suspend l'adresse IP des installations qu'il juge trop bavardes, pour une durée qui
+double à chaque récidive.</p>
+<ul>
+    <li><strong>Chaque onglet suit sa cadence.</strong> Notifications et messagerie toutes les trois
+    heures, menus de la cantine deux fois par jour, tout le reste à chaque cycle — emploi du temps
+    compris, bien qu'il soit le plus cher (45 requêtes), parce qu'une annulation de cours vue six
+    heures plus tard ne sert à rien. Un cycle courant passe de 107 requêtes et 4 ré-authentifications
+    à <strong>72 requêtes et aucune</strong>.</li>
+    <li><strong>Un onglet en panne n'emporte plus le cycle.</strong> Une exception inattendue
+    abandonnait tout ce qui avait déjà été relevé : une anomalie sur la messagerie faisait disparaître
+    notes et emploi du temps du widget. Chaque onglet est isolé, et celui qui échoue conserve la
+    valeur de son relevé précédent.</li>
+    <li><strong>La plage de collecte est réglable</strong> en configuration du plugin (7h–20h par
+    défaut), et peut enjamber minuit.</li>
+    <li><strong>Quatre catégories peuvent être coupées</strong> — messagerie, cantine, notifications,
+    compétences. Leurs commandes ne sont plus créées, et Pronote n'est plus interrogé pour ces
+    onglets. Les commandes déjà existantes ne sont pas supprimées.</li>
+</ul>
+<div class="callout callout-info">
+    <strong>Aucune commande ne se vide</strong>
+    Un onglet sauté ou en échec renvoie sa dernière valeur connue : les commandes gardent leur
+    contenu et le widget reste complet.
+</div>
+
+<h2>Durcissement issu de l'audit de sécurité <span class="badge badge-sec">1.4.7</span></h2>
+<p>Les quatre points restés ouverts à l'audit de juin 2026 sont traités. Ils partageaient une
+même racine : un secret devenu illisible n'était traité nulle part comme tel.</p>
+<ul>
+    <li><strong>Un compte illisible n'arrête plus la collecte des autres enfants.</strong> Le démon
+    s'arrêtait net (<code>exit(1)</code>) quand un mot de passe enregistré ne pouvait plus être
+    déchiffré — ce qui arrive après régénération de la clé API de Jeedom. Comme il sert tous les
+    équipements ProJote, toute la fratrie cessait d'être collectée. Seul l'équipement concerné est
+    désormais abandonné, et il est nommé dans le journal.</li>
+    <li><strong>Le message d'erreur dit enfin la vérité.</strong> Dans le même cas, la validation
+    par identifiants envoyait à Pronote le mot de passe encore chiffré : le refus ressemblait à des
+    identifiants erronés, et on les ressaisissait en boucle. L'écran indique maintenant qu'il faut
+    réenregistrer le secret une fois, et pourquoi.</li>
+    <li><strong>Les actions de l'interface vérifient le plugin propriétaire de l'équipement.</strong>
+    Changement d'enfant, lecture du widget, envoi et suppression de photo : un équipement
+    appartenant à un autre plugin est refusé, là où il était accepté sans contrôle.</li>
+    <li><strong>L'identifiant d'équipement est validé avant tout accès disque</strong> — refusé s'il
+    n'est pas un entier, plutôt que nettoyé en silence.</li>
+</ul>
+<p>Éprouver ces correctifs sur le compte de démonstration en a révélé deux autres, traités dans la
+foulée :</p>
+<ul>
+    <li><strong>Un mot de passe illisible devenait un mot de passe vide.</strong> Le remplissage de
+    fin n'était pas vérifié au déchiffrement : avec une mauvaise clé, l'opération rendait une chaîne
+    vide quinze fois sur seize, au lieu d'échouer. Les deux correctifs ci-dessus ne se
+    déclenchaient donc jamais — Pronote refusait un mot de passe vide, et l'écran parlait
+    d'identifiants incorrects.</li>
+    <li><strong>Une connexion refusée était annoncée comme réussie.</strong> Pronote ne renvoie pas
+    d'erreur sur un refus d'identifiants : il rend un compte non connecté. Le script de validation
+    l'ignorait et se terminait normalement.</li>
+</ul>
+<div class="callout callout-info">
+    <strong>Rien à faire de votre côté</strong>
+    Aucun réglage ne change et aucune donnée n'est touchée. Si un compte affichait « mot de passe
+    incorrect » sans raison apparente depuis une régénération de clé API, il suffit de ressaisir ses
+    identifiants une fois.
+</div>
 
 <h2>Bouton de don</h2>
 <p>Un bouton <strong>Don</strong> (<i class="fas fa-mug-hot"></i>) est ajouté dans la page de gestion du plugin, à côté des boutons <em>Ajouter</em> et <em>Configuration</em>. Un clic ouvre une fenêtre modale proposant un don via <a href="https://ko-fi.com/aldarande">Ko-fi</a>.</p>
@@ -321,6 +845,58 @@ ProJote_update()   → _ProJote_setVersion()</code></pre>
         Jeedom 4.4+ · Python 3.9+ · Debian 11/12 · Comptes élèves et parents.
     </div>
 
+
+    <!-- ── Aperçu ─────────────────────────────
+         Les images vivent dans docs/images/, sous le nom <id>_screenshotN.png :
+         c'est de là, et sous ce nom, que le Market Jeedom prend les captures de
+         la fiche du plugin. Vérifié sur le plugin officiel Enedis, dont seul
+         enedis_screenshot1.png se retrouve dans le magasin du Market — les
+         autres images du même dossier, non.
+         Elles sont volontairement de largeur naturelle : le panneau est large,
+         les widgets étroits, et les forcer à la même taille les rendrait
+         illisibles.
+    ───────────────────────────────────────── -->
+    <h1 id="apercu">Aperçu</h1>
+
+    <p>Trois écrans suffisent à montrer ce que le plugin ajoute à Jeedom. Les captures
+    ci-dessous proviennent du site de démonstration de Pronote : aucune donnée réelle
+    d'élève n'y figure.</p>
+
+    <h2>Le panneau, pour suivre toute la fratrie</h2>
+    <p>Accessible par une icône sous le menu <em>Accueil</em>, avec un onglet par enfant :
+    identité, compteurs de vie scolaire, emploi du temps du jour et du lendemain, dernières
+    notes, devoirs, punitions et lien d'abonnement au calendrier.</p>
+    <p><img src="../images/ProJote_screenshot1.png"
+            alt="Panneau ProJote : un onglet par enfant, identité, statistiques, emploi du temps, notes, devoirs et calendrier"
+            style="max-width:100%;border:1px solid #e0e8e4;border-radius:6px;"></p>
+
+    <h2>Le widget, sur le tableau de bord</h2>
+    <p>Un équipement par élève, avec ses onglets — devoirs, notes, absences, retards,
+    punitions, menu de la cantine, messagerie et statistiques. Les pastilles rouges
+    signalent ce qui demande votre attention.</p>
+
+    <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:flex-start;">
+        <figure style="margin:0;max-width:461px;">
+            <img src="../images/ProJote_screenshot2.png"
+                 alt="Widget ProJote, onglet Messagerie : discussions Pronote avec expéditeur, date et extrait"
+                 style="max-width:100%;border:1px solid #e0e8e4;border-radius:6px;">
+            <figcaption style="font-size:12px;color:#6b7a75;margin-top:6px;">
+                Onglet <strong>Messagerie</strong> — les discussions Pronote, expéditeur et extrait,
+                avec le nombre de messages non lus.
+            </figcaption>
+        </figure>
+        <figure style="margin:0;max-width:457px;">
+            <img src="../images/ProJote_screenshot3.png"
+                 alt="Widget ProJote, onglet Retards : moyenne générale, puis chaque retard avec sa date, sa durée et la mention justifié ou non"
+                 style="max-width:100%;border:1px solid #e0e8e4;border-radius:6px;">
+            <figcaption style="font-size:12px;color:#6b7a75;margin-top:6px;">
+                Onglet <strong>Retards</strong> — chaque retard avec sa date, sa durée et la mention
+                <em>justifié</em> ou non. En haut, la moyenne générale de la période en cours et sa
+                barre de progression.
+            </figcaption>
+        </figure>
+    </div>
+
     <!-- ── Installation ───────────────────── -->
     <h1 id="installation">Installation</h1>
     <ol>
@@ -340,7 +916,7 @@ ProJote_update()   → _ProJote_setVersion()</code></pre>
     <!-- ── Connexion ──────────────────────── -->
     <h1 id="connexion">Connexion</h1>
     <p>Deux méthodes sont disponibles. La méthode <strong>QR Code</strong> est recommandée car elle ne nécessite pas de stocker votre mot de passe.</p>
-    <img src="../picture/Image - connexion.png" alt="Sélection de la méthode de connexion" style="max-width:480px;">
+    <img src="../images/Image - connexion.png" alt="Sélection de la méthode de connexion" style="max-width:480px;">
 
     <h2 id="login">Par identifiants (Login)</h2>
     <p>Renseignez les informations suivantes dans la configuration de l'équipement :</p>
@@ -359,7 +935,7 @@ https://demo.index-education.net/pronote/eleve.html
 
 # Compte parent
 https://xxxxx.index-education.net/pronote/parent.html</code></pre>
-    <img src="../picture/Image - Login.png" alt="Formulaire de connexion par identifiants" style="max-width:480px;">
+    <img src="../images/Image - Login.png" alt="Formulaire de connexion par identifiants" style="max-width:480px;">
     <p>Cliquez sur <strong>Valider</strong>. Le plugin se connecte, génère un token persistant et sauvegarde les données.</p>
 
     <h2 id="qrcode">Par QR Code</h2>
@@ -371,7 +947,7 @@ https://xxxxx.index-education.net/pronote/parent.html</code></pre>
         <li>Choisissez un <strong>code PIN à 4 chiffres</strong> de votre choix.</li>
         <li>Cliquez sur <strong>Générer</strong>.</li>
     </ol>
-    <img src="../picture/Image - Gen QR CODE Pronote.png" alt="Génération QR Code Pronote" style="max-width:400px;">
+    <img src="../images/Image - Gen QR CODE Pronote.png" alt="Génération QR Code Pronote" style="max-width:400px;">
 
     <h3>2 — Capturer le QR Code</h3>
     <p>Sous Windows, utilisez la capture d'écran clavier pour copier le QR Code :</p>
@@ -385,7 +961,7 @@ https://xxxxx.index-education.net/pronote/parent.html</code></pre>
         <li>Saisissez le PIN à 4 chiffres choisi précédemment.</li>
         <li>Cliquez sur <strong>Valider</strong>.</li>
     </ol>
-    <img src="../picture/Image - PRojote Qrcode target.png" alt="Zone de dépôt du QR Code" style="max-width:400px;">
+    <img src="../images/Image - PRojote Qrcode target.png" alt="Zone de dépôt du QR Code" style="max-width:400px;">
 
     <div class="callout callout-info">
         <strong>Token backup automatique</strong>
@@ -444,7 +1020,7 @@ https://xxxxx.index-education.net/pronote/parent.html</code></pre>
     </ul>
 
     <h2 id="widget-personnalisation">Personnalisation du widget</h2>
-    <p>Les paramètres suivants sont accessibles dans la configuration de l'équipement, onglet <strong>Affichage</strong> → section <em>Paramètres avancés</em> :</p>
+    <p>Les paramètres suivants sont accessibles dans la configuration de l'équipement, onglet <strong>Affichage</strong> → section <em>Personnalisation du widget</em>. À ne pas confondre avec <em>Paramètres avancés</em>, qui règle la collecte et vit dans l'onglet <strong>Équipement</strong> :</p>
     <table>
         <thead><tr><th>Paramètre</th><th>Valeurs</th><th>Défaut</th><th>Description</th></tr></thead>
         <tbody>
@@ -782,10 +1358,19 @@ https://xxxxx.index-education.net/pronote/parent.html</code></pre>
                 </td>
             </tr>
             <tr>
-                <td>Session expirée (message dans le centre)</td>
+                <td>Connexion refusée (message dans le centre)</td>
                 <td>
                     Depuis la v0.9, un token de secours est utilisé automatiquement.<br>
-                    Si l'erreur persiste, re-validez la connexion depuis la configuration de l'équipement.
+                    Si l'erreur persiste au relevé suivant, re-validez la connexion depuis la configuration de l'équipement.
+                </td>
+            </tr>
+            <tr>
+                <td>Pronote injoignable</td>
+                <td>
+                    Le serveur de l'établissement (ou son ENT) ne répond pas. Ni le jeton ni vos
+                    identifiants ne sont en cause : <strong>rien à faire</strong>, le plugin
+                    réessaie à chaque relevé et reprend seul.<br>
+                    Si cela dure plus d'une journée, vérifiez que Pronote s'ouvre depuis un navigateur.
                 </td>
             </tr>
             <tr>
@@ -817,8 +1402,7 @@ https://xxxxx.index-education.net/pronote/parent.html</code></pre>
     <table>
         <thead><tr><th>Ressource</th><th>Lien</th></tr></thead>
         <tbody>
-            <tr><td>Signaler un bug</td><td><a href="https://github.com/aldarande/ProJote/issues">Issues GitHub — aldarande/ProJote</a></td></tr>
-            <tr><td>Forum communauté Jeedom</td><td><a href="https://community.jeedom.com/">community.jeedom.com</a></td></tr>
+            <tr><td>Signaler un bug</td><td><a href="https://community.jeedom.com/t/bug-projote/150998">Forum communauté Jeedom — sujet « Bug ProJote »</a></td></tr>
             <tr><td>Auteur</td><td><a href="https://github.com/aldarande">github.com/aldarande</a></td></tr>
         </tbody>
     </table>
